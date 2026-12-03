@@ -2,7 +2,8 @@
 
 Generated with `pip-licenses` against the project's own virtualenv
 (`.venv/bin/pip-licenses --format=markdown --with-urls --order=license`),
-run 2026-12-03. Re-run that command any time dependencies change; this
+run 2026-12-03, re-run after adding `websockets` for the Slice 4 Flow
+driver (same day). Re-run that command any time dependencies change; this
 file is a snapshot, not a guarantee about future installs.
 
 Behavioral source: `docs/behavioral_spec.txt` section 2.E / AC11 — only
@@ -16,6 +17,7 @@ copyleft licenses are disallowed without separate written owner sign-off.
 |---|---|---|---|
 | `mcp` | 2.3.0 | MIT | Official Model Context Protocol SDK — server + client transport |
 | `pydantic` | 2.14.4 | MIT | Config/data models (`GatewayConfig`, `AccountSlotConfig`) |
+| `websockets` | 17.4 | BSD-3-Clause | CDP JSON-RPC-over-WebSocket transport for `flow_driver.py` (Slice 4) |
 
 Dev/test-only extras (`pip install -e ".[dev]"`):
 
@@ -46,6 +48,7 @@ copyleft (GPL/AGPL/LGPL) dependency is used, declared, or required.
 | sse-starlette | 3.7.1 | BSD-3-Clause |
 | starlette | 1.10.0 | BSD-3-Clause |
 | uvicorn | 0.55.0 | BSD-3-Clause |
+| websockets | 17.4 | BSD-3-Clause |
 | PyJWT | 2.15.1 | MIT |
 | annotated-types | 0.8.0 | MIT |
 | anyio | 4.16.0 | MIT |
@@ -77,3 +80,20 @@ No GPL/AGPL/LGPL or other copyleft license appears anywhere in the
 transitive dependency closure as of this report. AC11 is satisfied for
 Slice 1: a report exists, lists direct dependencies, and contains no
 disallowed license.
+
+## Slice 4 provenance note — StudioWright checked, NOT taken as a dependency
+
+`studiowright` (github.com/umutkocak/studiowright) was inspected read-only
+on the owner's `webdock-agy` host at the version installed there
+(`v0.2.13`, matching its own `origin/HEAD`): `LICENSE` is a standard MIT
+license (Copyright (c) 2026 Umut Koçak) — compatible with the spec's
+allow-list, and it is explicitly *not* the forbidden prior project this
+repository is bound not to read (that is the old/upstream `flow-gateway`,
+a separate project never opened by this work). It was not added as a
+`pyproject.toml` dependency: its own selector module
+(`studiowright.flow.selectors`) still pins Flow's composer to the retired
+`flow-prompt-box` element, which the live page no longer serves (see
+`docs/slice4_driver_plan.md` and `flow_driver.py`'s module docstring), so
+depending on it for the actual submit path would either silently fail or
+drive a stale element. `flow_driver.py` instead implements the CDP
+interaction directly against the owner-confirmed live selector contract.

@@ -138,16 +138,33 @@ scanned with `gitleaks` immediately before each push with zero findings
 
 ## Next step toward a live Flow-generation driver
 
-The owner's stated priority is real Flow generation through MCP, not
-further infrastructure. The idempotency layer in this checkpoint is
-deliberately backend-agnostic: `BillingGateway.submit()` calls exactly
-one backend method, `execute(idempotency_key, payload) -> dict`. The
-concrete next step is a **Slice 4** backend implementing that same
-method against the owner's single real Chrome-profile session (spec
-section 2.B / AC4), wired in place of `SyntheticBillingBackend` — no
-change to the idempotency/conflict/concurrency guarantees above is
-required to do this. That real driver is **not implemented or attempted
-in this checkpoint**: no real paid Flow call has been made, and none of
-this repository's test output should be read as evidence that Flow
-generation works end to end. Building it requires an explicit owner
-decision on the real account/session material to drive it with.
+Implemented in this checkpoint: `src/flow_gateway_independent/flow_driver.py`
+(`FlowBrowserBackend`), a real CDP-driven adapter behind the *unmodified*
+`BillingGateway.submit()` seam — `billing.py`'s type hint widened from
+`SyntheticBillingBackend` to a `PaidBackend` protocol so either backend can
+be wired in, but the idempotency/conflict/concurrency guarantees themselves
+are untouched. It drives Flow's live composer
+(`flow-creative-agent-prompt-box [contenteditable=true]`, confirmed live by
+the owner — the retired `flow-prompt-box` is gone) via genuine CDP `Input`
+events (`Input.dispatchMouseEvent`, `Input.insertText`), correlates
+specifically the *new* result against a DOM baseline taken before submit,
+and returns a clean, replayable `"failed"` for every pre-submit refusal
+(not-ready page, forced un-closeable agent-mode surface, an unconfirmed
+cost warning, an invalid/over-the-cap payload) or raises
+`FlowAmbiguousResult` — turned by the untouched `BillingGateway` into a
+durable UNKNOWN — only when a submit was *actually dispatched* and its
+outcome cannot be confidently determined (no new result, more than one
+candidate, or a parsed provider refusal).
+
+Proven so far, all locally, all offline (`tests/test_flow_driver_synthetic.py`,
+`tests/test_flow_driver_mcp_integration.py`, 9 new tests, 43/43 total
+passing): the contract-check/insert/click/correlate code path against an
+in-process fake CDP double, including that a single `execute()` call never
+dispatches more than one submit click even under concurrent calls on one
+profile, and a real local round trip through the actual `mcp` SDK client
+transport exercising `FlowBrowserBackend` through the live
+`submit_billable_operation` tool. **No live browser, no real Flow traffic,
+and no spend occurred in this checkpoint** — see
+`docs/slice4_driver_plan.md` (left uncommitted/untracked on purpose, for
+owner review before inclusion) for the recon this was based on, and the
+owner's task brief for the one separately-authorized live test.

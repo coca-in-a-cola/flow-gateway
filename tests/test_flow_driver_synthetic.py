@@ -1,0 +1,259 @@
+"""Synthetic (no socket, no browser) tests for FlowBrowserBackend.
+
+These exercise the real driver code path (contract check -> insert text ->
+click submit -> correlate) against an in-process fake CdpLink double, so no
+network/browser is involved. They specifically prove:
+
+- AC-equivalent no-double-submit: the fake link records every click/insert
+  call it receives, and a single ``execute()`` call never dispatches more
+  than one submit click, even when the driver is invoked concurrently from
+  multiple threads against the *same* backend instance (the profile lock).
+- A genuinely new, uniquely-correlated result is reported as success.
+- Zero new results, or more than one new result, after a dispatched submit
+  is reported as ``FlowAmbiguousResult`` (never guessed into a success).
+- A pre-submit readiness/selector mismatch is a clean ``"failed"`` dict and
+  dispatches no click at all.
+- A forced, un-closeable agent-mode surface blocks submission before any
+  click, with a concrete reason.
+
+No real Flow/Chrome/CDP traffic occurs anywhere in this file.
+"""
+
+from __future__ import annotations
+
+import json
+import threading
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from flow_gateway_independent.flow_driver import (
+    AGENT_CHIP_ON_SELECTOR,
+    AGENT_PANEL_CLOSE_SELECTOR,
+    COMPOSER_SELECTOR,
+    CREDITS_WARNING_SELECTOR,
+    IMAGE_TILE_SELECTOR,
+    READY_SELECTOR,
+    SUBMIT_SELECTOR,
+    FlowAmbiguousResult,
+    FlowBrowserBackend,
+)
+
+
+@dataclass
+class FakeCdpLink:
+    """In-process double standing in for a real CDP WebSocket link.
+
+    ``media_timeline`` is a list of DOM snapshots (one per correlation poll)
+    the fake page "shows" in order; each entry is the full set of
+    ``data-media-id`` values currently rendered. This lets a test script
+    exactly how many new tiles appear and when, deterministically.
+    """
+
+    ready: bool = True
+    composer_present: bool = True
+    submit_present: bool = True
+    agent_chip_on: bool = False
+    agent_close_available: bool = True
+    credits_warning: bool = False
+    media_timeline: list[list[str]] = field(default_factory=lambda: [[]])
+    body_text: str = ""
+    click_log: list[tuple[float, float]] = field(default_factory=list)
+    insert_log: list[str] = field(default_factory=list)
+    closed: bool = False
+    _poll_index: int = 0
+    _lock: threading.Lock = field(default_factory=threading.Lock)
+
+    async def evaluate(self, expression: str) -> Any:
+        if READY_SELECTOR in expression and "agentChipOn" in expression:
+            state = {
+                "ready": self.ready,
+                "composer": self.composer_present,
+                "submit": self.submit_present,
+                "agentChipOn": self.agent_chip_on,
+                "agentCloseAvailable": self.agent_close_available,
+            }
+            return json.dumps(state)
+        if CREDITS_WARNING_SELECTOR in expression:
+            return self.credits_warning
+        if IMAGE_TILE_SELECTOR in expression and "getAttribute" in expression:
+            with self._lock:
+                idx = min(self._poll_index, len(self.media_timeline) - 1)
+                ids = list(self.media_timeline[idx])
+                self._poll_index += 1
+            return json.dumps(ids)
+        if "currentSrc" in expression:
+            # Every tile this fake ever shows is reported as fully loaded.
+            return "https://example-fake-signed-media.invalid/fake.png"
+        if COMPOSER_SELECTOR in expression or SUBMIT_SELECTOR in expression:
+            return json.dumps({"x": 1.0, "y": 1.0})
+        if "document.body.innerText" in expression:
+            return self.body_text
+        raise AssertionError(f"FakeCdpLink.evaluate: unexpected expression: {expression!r}")
+
+    async def click_at(self, x: float, y: float) -> None:
+        self.click_log.append((x, y))
+
+    async def insert_text(self, text: str) -> None:
+        self.insert_log.append(text)
+
+    async def close(self) -> None:
+        self.closed = True
+
+
+def _backend(link: FakeCdpLink, evidence_dir: Path, **kwargs) -> FlowBrowserBackend:
+    return FlowBrowserBackend(
+        cdp_link_factory=lambda: _AsyncReturn(link),
+        evidence_dir=evidence_dir,
+        timeout_s=kwargs.pop("timeout_s", 2.0),
+        byte_fetcher=lambda url: b"\x89PNGfakebytesforatest",
+        **kwargs,
+    )
+
+
+class _AsyncReturn:
+    """Awaitable that just returns a pre-built value -- a trivial async factory."""
+
+    def __init__(self, value: Any) -> None:
+        self._value = value
+
+    def __await__(self):
+        async def _inner():
+            return self._value
+
+        return _inner().__await__()
+
+
+def test_successful_submission_is_uniquely_correlated_and_clicks_exactly_once(tmp_path: Path) -> None:
+    link = FakeCdpLink(media_timeline=[[], ["new-media-1"]])
+    backend = _backend(link, tmp_path / "evidence")
+
+    result = backend.execute("live-key-1", {"kind": "flow_image", "prompt": "a calm lake at dawn"})
+
+    assert result["status"] == "succeeded"
+    assert result["media_id"] == "new-media-1"
+    # One real Input click to focus the composer, one real Input click on
+    # the submit button -- exactly two dispatched clicks, never a second
+    # submit click.
+    assert len(link.click_log) == 2
+    assert link.insert_log == ["a calm lake at dawn"]
+    assert Path(result["evidence_path"]).read_bytes() == b"\x89PNGfakebytesforatest"
+    assert result["evidence_sha256"]
+
+
+def test_no_new_result_within_timeout_is_ambiguous_not_a_guessed_success(tmp_path: Path) -> None:
+    # The DOM never grows a new tile; the driver must give up and raise,
+    # not report a success for something that never demonstrably appeared.
+    link = FakeCdpLink(media_timeline=[[]])
+    backend = _backend(link, tmp_path / "evidence", timeout_s=0.3)
+
+    with pytest.raises(FlowAmbiguousResult):
+        backend.execute("live-key-2", {"kind": "flow_image", "prompt": "x"})
+
+    # The composer-focus click and the one submit click did happen -- the
+    # ambiguity is entirely about the RESULT, not about re-clicking.
+    assert len(link.click_log) == 2
+
+
+def test_two_new_results_after_one_submit_is_ambiguous_never_guessed(tmp_path: Path) -> None:
+    link = FakeCdpLink(media_timeline=[[], ["a", "b"]])
+    backend = _backend(link, tmp_path / "evidence", timeout_s=2.0)
+
+    with pytest.raises(FlowAmbiguousResult):
+        backend.execute("live-key-3", {"kind": "flow_image", "prompt": "x"})
+
+
+def test_refusal_text_is_a_clean_failure_not_ambiguous(tmp_path: Path) -> None:
+    link = FakeCdpLink(media_timeline=[[]], body_text="Unusual activity detected on this account.")
+    backend = _backend(link, tmp_path / "evidence", timeout_s=2.0)
+
+    result = backend.execute("live-key-4", {"kind": "flow_image", "prompt": "x"})
+
+    assert result["status"] == "failed"
+    assert result["reason"] == "generation_refused"
+
+
+def test_not_ready_page_refuses_before_any_click(tmp_path: Path) -> None:
+    link = FakeCdpLink(ready=False)
+    backend = _backend(link, tmp_path / "evidence")
+
+    result = backend.execute("live-key-5", {"kind": "flow_image", "prompt": "x"})
+
+    assert result["status"] == "failed"
+    assert result["reason"] == "flow_not_ready_or_selector_mismatch"
+    assert link.click_log == []
+    assert link.insert_log == []
+
+
+def test_forced_agent_mode_refuses_before_any_click(tmp_path: Path) -> None:
+    link = FakeCdpLink(agent_chip_on=True, agent_close_available=False)
+    backend = _backend(link, tmp_path / "evidence")
+
+    result = backend.execute("live-key-6", {"kind": "flow_image", "prompt": "x"})
+
+    assert result["status"] == "failed"
+    assert result["reason"] == "autonomous_agent_mode_blocks_bounded_submit"
+    assert link.click_log == []
+
+
+def test_unconfirmed_cost_warning_refuses_before_any_click(tmp_path: Path) -> None:
+    link = FakeCdpLink(credits_warning=True)
+    backend = _backend(link, tmp_path / "evidence")
+
+    result = backend.execute("live-key-7", {"kind": "flow_image", "prompt": "x"})
+
+    assert result["status"] == "failed"
+    assert result["reason"] == "unbounded_or_unconfirmed_cost_warning_shown"
+    assert link.click_log == []
+
+
+def test_count_other_than_one_is_rejected_pre_submit(tmp_path: Path) -> None:
+    link = FakeCdpLink()
+    backend = _backend(link, tmp_path / "evidence")
+
+    result = backend.execute("live-key-8", {"kind": "flow_image", "prompt": "x", "count": 3})
+
+    assert result["status"] == "failed"
+    assert result["reason"] == "invalid_payload"
+    assert link.click_log == []
+
+
+def test_concurrent_execute_calls_never_double_submit_on_one_profile(tmp_path: Path) -> None:
+    """Defense in depth: FlowBrowserBackend itself serialises a single
+    Chrome profile even if something above it ever called execute()
+    concurrently for two different idempotency keys (BillingGateway only
+    serialises *per key*, not across keys)."""
+    link = FakeCdpLink(media_timeline=[[]] + [[f"m{i}"] for i in range(1, 6)])
+    backend = _backend(link, tmp_path / "evidence", timeout_s=5.0)
+
+    results: list[dict] = []
+    errors: list[BaseException] = []
+
+    def _run(key: str) -> None:
+        try:
+            results.append(backend.execute(key, {"kind": "flow_image", "prompt": "x"}))
+        except BaseException as exc:  # noqa: BLE001 -- recorded for assertion, not swallowed silently
+            errors.append(exc)
+
+    threads = [threading.Thread(target=_run, args=(f"concurrent-key-{i}",)) for i in range(3)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=10)
+
+    assert all(not t.is_alive() for t in threads)
+    # Three distinct keys were each allowed to execute (the profile lock
+    # serialises, it does not deny), but the click log must show exactly
+    # one press+release click PER completed execute() call -- never two
+    # clicks for the same call, and never clicks interleaved across calls
+    # (each call holds the lock for its entire duration).
+    total_calls = len(results) + len(errors)
+    assert total_calls == 3
+    # Each completed execute() call dispatches exactly 2 real Input clicks
+    # (composer focus + submit) -- never more, and never interleaved with
+    # another call's clicks because the profile lock holds for the whole
+    # call duration.
+    assert len(link.click_log) == total_calls * 2

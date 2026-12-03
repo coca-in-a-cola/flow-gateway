@@ -22,7 +22,7 @@ import os
 import threading
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Protocol
 
 from flow_gateway_independent.idempotency import (
     CachedOutcome,
@@ -30,6 +30,15 @@ from flow_gateway_independent.idempotency import (
 )
 
 BackendOutcomePolicy = Callable[[str, dict[str, Any]], str]
+
+
+class PaidBackend(Protocol):
+    """Anything ``BillingGateway`` can drive: one method, same shape as
+    ``SyntheticBillingBackend.execute`` and now also
+    ``flow_gateway_independent.flow_driver.FlowBrowserBackend.execute``.
+    """
+
+    def execute(self, idempotency_key: str, payload: dict[str, Any]) -> dict[str, Any]: ...
 
 
 class AmbiguousBackendOutcomeError(RuntimeError):
@@ -123,7 +132,7 @@ class BillingGateway:
     unknown) -- see ``idempotency.py`` for the exact exceptions raised.
     """
 
-    def __init__(self, store: IdempotencyStore, backend: SyntheticBillingBackend) -> None:
+    def __init__(self, store: IdempotencyStore, backend: PaidBackend) -> None:
         self._store = store
         self._backend = backend
 

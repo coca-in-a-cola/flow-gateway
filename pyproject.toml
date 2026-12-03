@@ -12,6 +12,7 @@ license = "LicenseRef-Proprietary"
 dependencies = [
     "mcp>=2.3.0,<3",
     "pydantic>=2,<3",
+    "websockets>=13,<18",
 ]
 
 [project.optional-dependencies]
