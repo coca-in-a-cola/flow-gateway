@@ -63,14 +63,24 @@ class FakeCdpLink:
     click_log: list[tuple[float, float]] = field(default_factory=list)
     insert_log: list[str] = field(default_factory=list)
     closed: bool = False
+    #: Simulates the real page's first-render race (see
+    #: ``FlowBrowserBackend._wait_for_ready_contract``): the contract check
+    #: reports not-ready for this many calls, then flips to ``ready``'s
+    #: real value. 0 (default) means "ready" is accurate from the first
+    #: check, matching every pre-existing test's assumption.
+    ready_after_n_contract_checks: int = 0
+    _contract_checks_done: int = 0
     _poll_index: int = 0
     _lock: threading.Lock = field(default_factory=threading.Lock)
 
     async def evaluate(self, expression: str) -> Any:
         if READY_SELECTOR in expression and "agentChipOn" in expression:
+            with self._lock:
+                self._contract_checks_done += 1
+                still_warming_up = self._contract_checks_done <= self.ready_after_n_contract_checks
             state = {
-                "ready": self.ready,
-                "composer": self.composer_present,
+                "ready": self.ready and not still_warming_up,
+                "composer": self.composer_present and not still_warming_up,
                 "agentChipOn": self.agent_chip_on,
             }
             return json.dumps(state)
@@ -115,6 +125,10 @@ def _backend(link: FakeCdpLink, evidence_dir: Path, **kwargs) -> FlowBrowserBack
         evidence_dir=evidence_dir,
         timeout_s=kwargs.pop("timeout_s", 2.0),
         byte_fetcher=lambda url: b"\x89PNGfakebytesforatest",
+        # Every pre-existing test here assumes a single, immediate contract
+        # check (FakeCdpLink has no render-race to wait out); only the
+        # dedicated readiness-poll test below overrides this.
+        contract_poll_timeout_s=kwargs.pop("contract_poll_timeout_s", 0.0),
         **kwargs,
     )
 
@@ -191,6 +205,41 @@ def test_not_ready_page_refuses_before_any_click(tmp_path: Path) -> None:
     assert result["reason"] == "flow_not_ready_or_selector_mismatch"
     assert link.click_log == []
     assert link.insert_log == []
+
+
+def test_readiness_poll_waits_out_a_transient_not_ready_first_read(tmp_path: Path) -> None:
+    """The real page can race its own first render (see gate1_probe.py's
+    recon note); a page that becomes ready after the contract check's
+    first couple of reads must still succeed, not be refused as
+    permanently not-ready on the first (too-early) read alone.
+    """
+    link = FakeCdpLink(ready_after_n_contract_checks=2, media_timeline=[[], ["new-media-poll"]])
+    backend = _backend(
+        link,
+        tmp_path / "evidence",
+        contract_poll_timeout_s=5.0,
+        contract_poll_interval_s=0.05,
+    )
+
+    result = backend.execute("live-key-poll-1", {"kind": "flow_image", "prompt": "x"})
+
+    assert result["status"] == "succeeded"
+    assert result["media_id"] == "new-media-poll"
+    assert link._contract_checks_done >= 3  # 2 "still warming up" reads, then a ready one
+
+
+def test_readiness_poll_still_fails_a_genuinely_not_ready_page(tmp_path: Path) -> None:
+    """A page that never becomes ready must still be refused -- the poll
+    only adds patience, never bypasses a real not-ready/selector-drift.
+    """
+    link = FakeCdpLink(ready=False)
+    backend = _backend(link, tmp_path / "evidence", contract_poll_timeout_s=0.3, contract_poll_interval_s=0.05)
+
+    result = backend.execute("live-key-poll-2", {"kind": "flow_image", "prompt": "x"})
+
+    assert result["status"] == "failed"
+    assert result["reason"] == "flow_not_ready_or_selector_mismatch"
+    assert link.click_log == []
 
 
 def test_forced_agent_mode_refuses_before_any_click(tmp_path: Path) -> None:

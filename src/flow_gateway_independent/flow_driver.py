@@ -365,6 +365,17 @@ class FlowBrowserBackend:
     evidence_dir: Path
     timeout_s: float = 90.0
     byte_fetcher: ByteFetcher = field(default=_default_byte_fetcher)
+    #: Bounded, zero-spend readiness poll before the contract check is
+    #: trusted as final. A brand-new CDP target's first
+    #: ``Runtime.evaluate`` can race Angular's first render pass on a real
+    #: page -- gate1_probe.py's recon needed an explicit sleep for exactly
+    #: this (see docs/slice4_driver_plan.md) -- so a single immediate
+    #: "not ready" read is not yet trustworthy as "really not ready".
+    #: This only adds patience to *detecting* readiness; it never bypasses
+    #: a genuinely-not-ready page, and every poll here is a read-only
+    #: selector-count probe, never an Input event.
+    contract_poll_timeout_s: float = 8.0
+    contract_poll_interval_s: float = 0.5
     _profile_lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
 
     def execute(self, idempotency_key: str, payload: dict[str, Any]) -> dict[str, Any]:
@@ -380,7 +391,7 @@ class FlowBrowserBackend:
     async def _execute_locked(self, idempotency_key: str, request: FlowImageRequest) -> dict[str, Any]:
         link = await self.cdp_link_factory()
         try:
-            contract = await self._check_contract(link)
+            contract = await self._wait_for_ready_contract(link)
             if not contract.ready or not contract.composer_present or not contract.submit_present:
                 return {
                     "status": "failed",
@@ -446,6 +457,25 @@ class FlowBrowserBackend:
         }
 
     # -- zero-spend contract check ---------------------------------------
+
+    async def _wait_for_ready_contract(self, link: CdpLink) -> UiContract:
+        """Poll ``_check_contract`` until it reports ready, or
+        ``contract_poll_timeout_s`` elapses -- whichever comes first.
+
+        Every iteration is exactly the same read-only selector-count probe
+        ``_check_contract`` already does; no Input event, no state change,
+        nothing billed. Returns the *last* contract read either way, so a
+        genuinely-not-ready/selector-drifted page still fails exactly as
+        before, just not on a possibly-too-early first read.
+        """
+        deadline = time.time() + self.contract_poll_timeout_s
+        contract = await self._check_contract(link)
+        while not (contract.ready and contract.composer_present and contract.submit_present):
+            if time.time() >= deadline:
+                return contract
+            await asyncio.sleep(self.contract_poll_interval_s)
+            contract = await self._check_contract(link)
+        return contract
 
     async def _check_contract(self, link: CdpLink) -> UiContract:
         probe = await link.evaluate(
