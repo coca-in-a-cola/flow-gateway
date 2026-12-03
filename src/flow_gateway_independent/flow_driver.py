@@ -60,6 +60,15 @@ __all__ = [
     "CdpLink",
     "WebSocketCdpLink",
     "UiContract",
+    "READY_SELECTOR",
+    "COMPOSER_TAG",
+    "COMPOSER_SELECTOR",
+    "SUBMIT_ICON",
+    "AGENT_CHIP_ON_SELECTOR",
+    "AGENT_PANEL_TAG",
+    "AGENT_CLOSE_ICON",
+    "CREDITS_WARNING_SELECTOR",
+    "IMAGE_TILE_SELECTOR",
 ]
 
 # ---------------------------------------------------------------------------
@@ -77,16 +86,51 @@ COMPOSER_TAG = "flow-creative-agent-prompt-box"
 COMPOSER_SELECTOR = f"{COMPOSER_TAG} [contenteditable='true']"
 #: The composer's own send control -- a button carrying the Material
 #: ``arrow_forward`` ligature, confirmed live inside the same element.
-SUBMIT_SELECTOR = f"{COMPOSER_TAG} button:has(mat-icon:text-is('arrow_forward'))"
+#: NOTE: Material ligature text is not expressible in *native* CSS (no
+#: ``:contains``/``:text-is`` pseudo-class outside Playwright's own
+#: selector engine, which this module does not use) -- this is found by a
+#: short JS filter over ``<mat-icon>.textContent``, built by
+#: ``_icon_button_js`` below, not by a CSS selector string.
+SUBMIT_ICON = "arrow_forward"
 #: A forced, un-closeable "agent decides what/how much to generate" surface
 #: is a functional blocker, not a selector detail -- see
-#: ``FlowUnboundedCostBlocked`` below.
+#: ``autonomous_agent_mode_blocks_bounded_submit`` below. Same ligature
+#: caveat as ``SUBMIT_ICON``: found via JS, not a CSS selector string.
 AGENT_CHIP_ON_SELECTOR = "button.agent-mode-chip.agent-mode-chip-checked"
-AGENT_PANEL_CLOSE_SELECTOR = "flow-agent-panel button.header-action:has(mat-icon:text-is('close'))"
+AGENT_PANEL_TAG = "flow-agent-panel"
+AGENT_CLOSE_ICON = "close"
 #: A per-generation cost/credit warning Flow shows before a charge is made.
 CREDITS_WARNING_SELECTOR = "button.prompt-warning-button"
 IMAGE_TILE_SELECTOR = "flow-image-tile"
 MEDIA_ID_ATTRIBUTE = "data-media-id"
+
+
+def _icon_button_js(scope_selector: str, icon_name: str, *, mode: str) -> str:
+    """A JS expression finding a ``<button>`` inside ``scope_selector`` whose
+    own ``<mat-icon>`` ligature text equals ``icon_name``.
+
+    ``mode="exists"`` returns a plain boolean (safe for ``returnByValue``).
+    ``mode="rect"`` returns either ``null`` or a JSON *string* of
+    ``{x, y}`` at the button's center -- deliberately pre-serialized with
+    ``JSON.stringify`` here (not a bare object) for the same
+    ``returnByValue`` reason the rest of this module already follows.
+    """
+    assert mode in ("exists", "rect")
+    body = (
+        "(() => {"
+        f"const scope = document.querySelector({json.dumps(scope_selector)});"
+        f"if (!scope) return {'false' if mode == 'exists' else 'null'};"
+        "const btn = [...scope.querySelectorAll('button')].find(b => {"
+        "const icon = b.querySelector('mat-icon');"
+        f"return icon && icon.textContent.trim() === {json.dumps(icon_name)};"
+        "});"
+    )
+    if mode == "exists":
+        body += "return !!btn;})()"
+    else:
+        body += "if (!btn) return null; const r = btn.getBoundingClientRect();"
+        body += "return JSON.stringify({x: r.x + r.width / 2, y: r.y + r.height / 2});})()"
+    return body
 
 #: Phrases observed to name a real, post-submit provider refusal. Kept as a
 #: short, documented, extendable list rather than a single brittle string.
@@ -213,16 +257,33 @@ class WebSocketCdpLink:
         websocket = await websockets.connect(ws_url, max_size=64 * 1024 * 1024)
         link = cls(websocket, target_id=target_id, debug_port=debug_port)
         await link._send("Page.enable")
-        await link._wait_for_load(timeout_s=timeout_s)
+        await link._wait_for_load(timeout_s=timeout_s, expected_url=url)
         return link
 
-    async def _wait_for_load(self, *, timeout_s: float) -> None:
+    async def _wait_for_load(self, *, timeout_s: float, expected_url: str) -> None:
+        """Wait for ``document.readyState === 'complete'`` on a REAL document,
+        not the transient ``about:blank`` document every new CDP target
+        starts on. Checking readyState alone races: a brand-new target can
+        report its initial blank document as already "complete" before
+        Chrome has even started navigating to ``expected_url``, which would
+        make every later selector probe silently run against the wrong page.
+
+        Deliberately does NOT require the final hostname to equal
+        ``expected_url``'s hostname: a same-origin product can legitimately
+        bounce through an auth/consent redirect on a different host before
+        landing. ``expected_url`` is accepted for a future, stricter check
+        but is not currently compared.
+        """
         deadline = time.time() + timeout_s
         while time.time() < deadline:
-            ready_state = await self.evaluate("document.readyState")
-            if ready_state == "complete":
+            state = await self.evaluate(
+                "JSON.stringify({readyState: document.readyState, isBlank: location.href === 'about:blank'})"
+            )
+            parsed = json.loads(state)
+            if parsed["readyState"] == "complete" and not parsed["isBlank"]:
                 return
             await asyncio.sleep(0.2)
+        raise FlowAmbiguousResult(f"tab never reached a real, loaded document within {timeout_s}s")
 
     async def _send(self, method: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
         async with self._lock:
@@ -393,20 +454,22 @@ class FlowBrowserBackend:
             f"return {{"
             f"ready: n({json.dumps(READY_SELECTOR)}) > 0,"
             f"composer: n({json.dumps(COMPOSER_SELECTOR)}) > 0,"
-            f"submit: n({json.dumps(SUBMIT_SELECTOR)}) > 0,"
-            f"agentChipOn: n({json.dumps(AGENT_CHIP_ON_SELECTOR)}) > 0,"
-            f"agentCloseAvailable: n({json.dumps(AGENT_PANEL_CLOSE_SELECTOR)}) > 0"
+            f"agentChipOn: n({json.dumps(AGENT_CHIP_ON_SELECTOR)}) > 0"
             f"}};"
             "})())"
         )
         state = json.loads(probe)
-        agent_forced = bool(state["agentChipOn"]) and not bool(state["agentCloseAvailable"])
+        submit_present = bool(await link.evaluate(_icon_button_js(COMPOSER_TAG, SUBMIT_ICON, mode="exists")))
+        agent_close_available = bool(
+            await link.evaluate(_icon_button_js(AGENT_PANEL_TAG, AGENT_CLOSE_ICON, mode="exists"))
+        )
+        agent_forced = bool(state["agentChipOn"]) and not agent_close_available
         return UiContract(
             ready=bool(state["ready"]),
             composer_present=bool(state["composer"]),
-            submit_present=bool(state["submit"]),
+            submit_present=submit_present,
             agent_mode_forced=agent_forced,
-            detail=json.dumps(state),
+            detail=json.dumps({**state, "submit": submit_present, "agentCloseAvailable": agent_close_available}),
         )
 
     async def _collect_media_ids(self, link: CdpLink) -> list[str]:
@@ -433,11 +496,7 @@ class FlowBrowserBackend:
         await link.insert_text(prompt)
 
     async def _click_submit(self, link: CdpLink) -> None:
-        rect = await link.evaluate(
-            f"(() => {{const e = document.querySelector({json.dumps(SUBMIT_SELECTOR)});"
-            "if (!e) return null; const r = e.getBoundingClientRect();"
-            "return JSON.stringify({x: r.x + r.width / 2, y: r.y + r.height / 2});})()"
-        )
+        rect = await link.evaluate(_icon_button_js(COMPOSER_TAG, SUBMIT_ICON, mode="rect"))
         if rect is None:
             raise FlowAmbiguousResult(
                 "submit button disappeared between the contract check and the click -- "

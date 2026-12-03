@@ -31,13 +31,12 @@ from typing import Any
 import pytest
 
 from flow_gateway_independent.flow_driver import (
-    AGENT_CHIP_ON_SELECTOR,
-    AGENT_PANEL_CLOSE_SELECTOR,
+    AGENT_CLOSE_ICON,
     COMPOSER_SELECTOR,
     CREDITS_WARNING_SELECTOR,
     IMAGE_TILE_SELECTOR,
     READY_SELECTOR,
-    SUBMIT_SELECTOR,
+    SUBMIT_ICON,
     FlowAmbiguousResult,
     FlowBrowserBackend,
 )
@@ -72,11 +71,17 @@ class FakeCdpLink:
             state = {
                 "ready": self.ready,
                 "composer": self.composer_present,
-                "submit": self.submit_present,
                 "agentChipOn": self.agent_chip_on,
-                "agentCloseAvailable": self.agent_close_available,
             }
             return json.dumps(state)
+        if SUBMIT_ICON in expression and "find" in expression and "rect" not in expression.lower():
+            # mode="exists" build for the submit button.
+            return self.submit_present
+        if SUBMIT_ICON in expression and "getBoundingClientRect" in expression:
+            # mode="rect" build for the submit button.
+            return json.dumps({"x": 1.0, "y": 1.0}) if self.submit_present else None
+        if AGENT_CLOSE_ICON in expression and "getBoundingClientRect" not in expression:
+            return self.agent_close_available
         if CREDITS_WARNING_SELECTOR in expression:
             return self.credits_warning
         if IMAGE_TILE_SELECTOR in expression and "getAttribute" in expression:
@@ -88,7 +93,7 @@ class FakeCdpLink:
         if "currentSrc" in expression:
             # Every tile this fake ever shows is reported as fully loaded.
             return "https://example-fake-signed-media.invalid/fake.png"
-        if COMPOSER_SELECTOR in expression or SUBMIT_SELECTOR in expression:
+        if COMPOSER_SELECTOR in expression:
             return json.dumps({"x": 1.0, "y": 1.0})
         if "document.body.innerText" in expression:
             return self.body_text
