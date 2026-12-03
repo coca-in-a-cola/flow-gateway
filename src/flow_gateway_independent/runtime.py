@@ -12,6 +12,26 @@ this same bind address (spec section 4, F6), which is not implemented here.
 
 Both listeners are bound to 127.0.0.1 by default: this is a localhost
 TLS-termination configuration, not a public-internet exposed service.
+
+## Paid-operation backend selection (``--backend``)
+
+By default (``--backend none``, unchanged from every prior checkpoint)
+``submit_billable_operation`` is not even registered -- ``build_mcp_server``
+is called with no ``billing_gateway`` and only the side-effect-free ``ping``
+tool exists. This preserves every existing deployment/test's behavior.
+
+Opting a real deployment into the idempotent paid-operation tool requires
+an explicit ``--backend {synthetic,flow_browser}`` plus ``--idempotency-db``
+(spec AC9: the idempotency mapping is a real SQLite file). ``synthetic``
+wires the in-process ``SyntheticBillingBackend`` test double (never calls
+anything real). ``flow_browser`` wires the real, CDP-driven
+``FlowBrowserBackend`` (``flow_driver.py``) and additionally requires
+``--flow-debug-port``, ``--flow-project-url`` and ``--flow-evidence-dir`` --
+the three pieces of real-world state (which Chrome DevTools Protocol port,
+which Flow project page, where signed/hashed result bytes are written,
+0600, never inside the git repo) that cannot have a safe default. Nothing
+about the idempotency/conflict/concurrency guarantees in ``billing.py`` or
+``idempotency.py`` changes for either backend choice.
 """
 
 from __future__ import annotations
@@ -30,6 +50,13 @@ from flow_gateway_independent.app import (
     build_plain_http_rejection_app,
 )
 from flow_gateway_independent.auth import load_bearer_token
+from flow_gateway_independent.billing import BillingGateway, PaidBackend, SyntheticBillingBackend
+from flow_gateway_independent.flow_driver import FlowBrowserBackend, WebSocketCdpLink
+from flow_gateway_independent.idempotency import IdempotencyStore
+
+#: Valid values for ``--backend``. ``"none"`` is the pre-existing behavior
+#: (no billing tool registered at all) and stays the default.
+BACKEND_CHOICES = ("none", "synthetic", "flow_browser")
 
 
 @dataclasses.dataclass(frozen=True)
@@ -41,11 +68,75 @@ class RuntimeOptions:
     tls_keyfile: str
     bearer_token_file: str
     mcp_path: str = DEFAULT_MCP_PATH
+    backend: str = "none"
+    idempotency_db: str | None = None
+    flow_debug_port: int | None = None
+    flow_project_url: str | None = None
+    flow_evidence_dir: str | None = None
+    flow_timeout_s: float = 90.0
+
+
+def validate_backend_options(opts: RuntimeOptions) -> None:
+    """Raise ``ValueError`` if ``opts.backend`` is missing a required,
+    no-safe-default field. Pure (no sqlite file, no socket) so it is cheap
+    to call eagerly at CLI-parse time, before anything starts listening.
+    """
+    if opts.backend == "none":
+        return
+    if opts.backend not in BACKEND_CHOICES:
+        raise ValueError(f"--backend must be one of {BACKEND_CHOICES}, got {opts.backend!r}")
+    if not opts.idempotency_db:
+        raise ValueError(f"--backend {opts.backend} requires --idempotency-db (spec AC9: a real SQLite file)")
+    if opts.backend == "flow_browser":
+        missing = [
+            flag
+            for flag, value in (
+                ("--flow-debug-port", opts.flow_debug_port),
+                ("--flow-project-url", opts.flow_project_url),
+                ("--flow-evidence-dir", opts.flow_evidence_dir),
+            )
+            if not value
+        ]
+        if missing:
+            raise ValueError(f"--backend flow_browser requires {', '.join(missing)}")
+
+
+def build_billing_gateway(opts: RuntimeOptions) -> BillingGateway | None:
+    """Build the ``BillingGateway`` named by ``opts.backend``, or ``None``.
+
+    Raises ``ValueError`` (see ``validate_backend_options``) when a chosen
+    backend is missing a required field -- never silently defaults a real
+    Chrome debug port, project URL or evidence directory.
+    """
+    validate_backend_options(opts)
+    if opts.backend == "none":
+        return None
+
+    assert opts.idempotency_db  # validated above
+    store = IdempotencyStore(opts.idempotency_db)
+    backend: PaidBackend
+    if opts.backend == "synthetic":
+        backend = SyntheticBillingBackend()
+    else:
+        # Validated non-None/non-empty by validate_backend_options above.
+        debug_port: int = opts.flow_debug_port  # type: ignore[assignment]
+        project_url: str = opts.flow_project_url  # type: ignore[assignment]
+        evidence_dir: str = opts.flow_evidence_dir  # type: ignore[assignment]
+
+        async def _open_tab() -> WebSocketCdpLink:
+            return await WebSocketCdpLink.open_tab(debug_port, project_url)
+
+        backend = FlowBrowserBackend(
+            cdp_link_factory=_open_tab,
+            evidence_dir=Path(evidence_dir),
+            timeout_s=opts.flow_timeout_s,
+        )
+    return BillingGateway(store, backend)
 
 
 def _build_servers(opts: RuntimeOptions) -> tuple[uvicorn.Server, uvicorn.Server]:
     token = load_bearer_token(opts.bearer_token_file)
-    mcp_server = build_mcp_server()
+    mcp_server = build_mcp_server(billing_gateway=build_billing_gateway(opts))
 
     https_app = build_https_mcp_app(mcp_server, token, mcp_path=opts.mcp_path)
     https_config = uvicorn.Config(
@@ -82,8 +173,19 @@ def _parse_args(argv: list[str] | None = None) -> RuntimeOptions:
     parser.add_argument("--tls-keyfile", required=True)
     parser.add_argument("--bearer-token-file", required=True)
     parser.add_argument("--mcp-path", default=DEFAULT_MCP_PATH)
+    parser.add_argument(
+        "--backend",
+        choices=BACKEND_CHOICES,
+        default="none",
+        help="Paid-operation backend to wire behind submit_billable_operation (default: none -- tool not registered).",
+    )
+    parser.add_argument("--idempotency-db", default=None, help="Required for --backend synthetic|flow_browser.")
+    parser.add_argument("--flow-debug-port", type=int, default=None, help="Required for --backend flow_browser.")
+    parser.add_argument("--flow-project-url", default=None, help="Required for --backend flow_browser.")
+    parser.add_argument("--flow-evidence-dir", default=None, help="Required for --backend flow_browser.")
+    parser.add_argument("--flow-timeout-s", type=float, default=90.0)
     args = parser.parse_args(argv)
-    return RuntimeOptions(
+    opts = RuntimeOptions(
         host=args.host,
         https_port=args.https_port,
         http_port=args.http_port,
@@ -91,7 +193,20 @@ def _parse_args(argv: list[str] | None = None) -> RuntimeOptions:
         tls_keyfile=str(Path(args.tls_keyfile)),
         bearer_token_file=str(Path(args.bearer_token_file)),
         mcp_path=args.mcp_path,
+        backend=args.backend,
+        idempotency_db=args.idempotency_db,
+        flow_debug_port=args.flow_debug_port,
+        flow_project_url=args.flow_project_url,
+        flow_evidence_dir=args.flow_evidence_dir,
+        flow_timeout_s=args.flow_timeout_s,
     )
+    try:
+        # Validate eagerly at parse time (clear CLI usage error, process
+        # never starts listening) rather than failing later inside serve().
+        validate_backend_options(opts)
+    except ValueError as exc:
+        parser.error(str(exc))
+    return opts
 
 
 def main(argv: list[str] | None = None) -> None:
