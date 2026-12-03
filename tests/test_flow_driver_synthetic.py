@@ -311,3 +311,49 @@ def test_concurrent_execute_calls_never_double_submit_on_one_profile(tmp_path: P
     # another call's clicks because the profile lock holds for the whole
     # call duration.
     assert len(link.click_log) == total_calls * 2
+
+
+def test_operational_milestones_are_logged_for_a_successful_submission(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Resolves the actual gap this incident exposed: production had zero
+    log lines for any submission (contract check, baseline, dispatch,
+    outcome), so a durable UNKNOWN required manual CDP forensics to
+    explain. These milestones must be visible via the standard logging
+    module -- never the prompt text itself."""
+    link = FakeCdpLink(media_timeline=[[], ["new-media-logged"]])
+    backend = _backend(link, tmp_path / "evidence")
+
+    with caplog.at_level("INFO", logger="flow_gateway_independent.flow_driver"):
+        result = backend.execute("live-key-log-1", {"kind": "flow_image", "prompt": "secret-prompt-text"})
+
+    assert result["status"] == "succeeded"
+    messages = [r.getMessage() for r in caplog.records]
+    assert any("execute start" in m and "live-key-log-1" in m for m in messages)
+    assert any("contract" in m and "ready=True" in m for m in messages)
+    assert any("baseline" in m and "media_count=0" in m for m in messages)
+    assert any("submit dispatched" in m for m in messages)
+    assert any("new result loaded" in m and "new-media-logged" in m for m in messages)
+    assert any("evidence saved" in m and "new-media-logged" in m for m in messages)
+    # The prompt text itself must never appear in any log record.
+    assert not any("secret-prompt-text" in m for m in messages)
+
+
+def test_ambiguous_timeout_is_logged_with_diagnostic_counts(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The exact incident shape: a submit was dispatched but no new tile
+    ever appeared within the budget. The deadline-exceeded branch must log
+    enough (timeout, baseline count, last observed new-id count) to
+    diagnose this from `journalctl` alone next time."""
+    link = FakeCdpLink(media_timeline=[[]])
+    backend = _backend(link, tmp_path / "evidence", timeout_s=0.3)
+
+    with caplog.at_level("INFO", logger="flow_gateway_independent.flow_driver"):
+        with pytest.raises(FlowAmbiguousResult):
+            backend.execute("live-key-log-2", {"kind": "flow_image", "prompt": "x"})
+
+    messages = [r.getMessage() for r in caplog.records]
+    assert any("submit dispatched" in m and "live-key-log-2" in m for m in messages)
+    assert any("correlation deadline exceeded" in m and "baseline=0" in m for m in messages)
+    assert any("ambiguous outcome" in m and "live-key-log-2" in m for m in messages)

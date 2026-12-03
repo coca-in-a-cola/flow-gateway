@@ -44,6 +44,7 @@ import asyncio
 import base64
 import hashlib
 import json
+import logging
 import threading
 import time
 import urllib.error
@@ -52,6 +53,18 @@ import urllib.request
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Protocol
+
+#: Operational visibility for exactly the incident class this module is
+#: most at risk of (a durable UNKNOWN from a 240s unconfirmed-result
+#: timeout) -- deliberately secret-/prompt-free: every call below logs
+#: booleans, counts and media ids (already non-secret; the pre-existing
+#: incident report names them directly), never the request prompt, never
+#: page body text beyond a boolean, never a signed media URL or bearer
+#: token. ``runtime.py`` enables INFO-level propagation to stderr (captured
+#: by the systemd journal) so a future ambiguous outcome is diagnosable
+#: from `journalctl` alone, without the manual CDP forensics this incident
+#: required.
+_log = logging.getLogger(__name__)
 
 __all__ = [
     "FlowDriverError",
@@ -531,16 +544,27 @@ class FlowBrowserBackend:
             return asyncio.run(self._execute_locked(idempotency_key, request))
 
     async def _execute_locked(self, idempotency_key: str, request: FlowImageRequest) -> dict[str, Any]:
+        _log.info("execute start key=%s", idempotency_key)
         link = await self.cdp_link_factory()
         try:
             contract = await self._wait_for_ready_contract(link)
+            _log.info(
+                "contract key=%s ready=%s composer=%s submit=%s agent_forced=%s",
+                idempotency_key,
+                contract.ready,
+                contract.composer_present,
+                contract.submit_present,
+                contract.agent_mode_forced,
+            )
             if not contract.ready or not contract.composer_present or not contract.submit_present:
+                _log.warning("contract mismatch key=%s detail=%s", idempotency_key, contract.detail)
                 return {
                     "status": "failed",
                     "reason": "flow_not_ready_or_selector_mismatch",
                     "detail": contract.detail,
                 }
             if contract.agent_mode_forced:
+                _log.warning("agent mode forced, refusing key=%s", idempotency_key)
                 return {
                     "status": "failed",
                     "reason": "autonomous_agent_mode_blocks_bounded_submit",
@@ -555,6 +579,7 @@ class FlowBrowserBackend:
                 f"document.querySelector({json.dumps(CREDITS_WARNING_SELECTOR)}) !== null"
             )
             if cost_signal:
+                _log.warning("cost warning shown pre-submit, refusing key=%s", idempotency_key)
                 return {
                     "status": "failed",
                     "reason": "unbounded_or_unconfirmed_cost_warning_shown",
@@ -563,15 +588,30 @@ class FlowBrowserBackend:
 
             baseline_ids = set(await self._collect_media_ids(link))
             submitted_at = time.time()
+            _log.info("baseline key=%s media_count=%d", idempotency_key, len(baseline_ids))
 
             await self._insert_prompt(link, request.prompt)
             await self._click_submit(link)
+            _log.info(
+                "submit dispatched key=%s prompt_chars=%d timeout_s=%.1f",
+                idempotency_key,
+                len(request.prompt),
+                self.timeout_s,
+            )
 
             outcome = await self._correlate_new_result(link, baseline_ids, submitted_at)
+            _log.info(
+                "correlation outcome key=%s kind=%s elapsed_s=%.1f",
+                idempotency_key,
+                outcome["kind"],
+                time.time() - submitted_at,
+            )
 
             if outcome["kind"] == "refused":
+                _log.warning("generation refused key=%s", idempotency_key)
                 return {"status": "failed", "reason": "generation_refused", "detail": outcome["detail"]}
             if outcome["kind"] == "ambiguous":
+                _log.warning("ambiguous outcome key=%s detail=%s", idempotency_key, outcome["detail"])
                 raise FlowAmbiguousResult(outcome["detail"])
 
             # Fetch + verify evidence bytes WHILE the link/session is still
@@ -590,6 +630,13 @@ class FlowBrowserBackend:
         evidence_path = self.evidence_dir / f"{idempotency_key}-{media_id}.bin"
         evidence_path.write_bytes(image_bytes)
         evidence_path.chmod(0o600)
+        _log.info(
+            "evidence saved key=%s media_id=%s bytes=%d sha256=%s",
+            idempotency_key,
+            media_id,
+            len(image_bytes),
+            digest,
+        )
 
         return {
             "status": "succeeded",
@@ -710,13 +757,29 @@ class FlowBrowserBackend:
         self, link: CdpLink, baseline_ids: set[str], submitted_at: float
     ) -> dict[str, Any]:
         deadline = submitted_at + self.timeout_s
+        poll_index = 0
+        last_new_ids_count = 0
         while time.time() < deadline:
             current_ids = set(await self._collect_media_ids(link))
             new_ids = current_ids - baseline_ids
+            last_new_ids_count = len(new_ids)
+            poll_index += 1
+            # One heartbeat every ~10 polls (~20s at the default 2s
+            # interval) plus always the very first one -- enough to show
+            # whether the page is even still reachable mid-wait, without
+            # flooding the journal for the normal ~5-15s case.
+            if poll_index == 1 or poll_index % 10 == 0:
+                _log.info(
+                    "poll tick elapsed_s=%.1f new_ids=%d baseline=%d",
+                    time.time() - submitted_at,
+                    len(new_ids),
+                    len(baseline_ids),
+                )
 
             body_text = (await link.evaluate("document.body.innerText.slice(0, 2000)")) or ""
             lowered = body_text.lower()
             if any(phrase in lowered for phrase in _REFUSAL_PHRASES):
+                _log.warning("refusal phrase matched elapsed_s=%.1f", time.time() - submitted_at)
                 return {"kind": "refused", "detail": body_text[:500]}
 
             if len(new_ids) == 1:
@@ -731,13 +794,18 @@ class FlowBrowserBackend:
                     "return src && !src.startsWith('data:') ? src : null;})()"
                 )
                 if loaded:
+                    _log.info(
+                        "new result loaded media_id=%s elapsed_s=%.1f", media_id, time.time() - submitted_at
+                    )
                     return {"kind": "succeeded", "media_id": media_id, "image_url": loaded, "confirmed_at": time.time()}
                 # Tile exists but has no loaded image source yet -- still
                 # running, keep polling rather than guessing.
+                _log.debug("new tile not yet loaded media_id=%s elapsed_s=%.1f", media_id, time.time() - submitted_at)
             elif len(new_ids) > 1:
                 # More than one new tile after exactly one submit of exactly
                 # one image: correlation is not unique. Never guess which
                 # one is "ours".
+                _log.warning("multiple new ids=%d elapsed_s=%.1f", len(new_ids), time.time() - submitted_at)
                 return {
                     "kind": "ambiguous",
                     "detail": f"{len(new_ids)} new media ids appeared after one submit; cannot uniquely correlate",
@@ -745,6 +813,12 @@ class FlowBrowserBackend:
 
             await asyncio.sleep(2.0)
 
+        _log.warning(
+            "correlation deadline exceeded timeout_s=%.1f baseline=%d last_new_ids=%d",
+            self.timeout_s,
+            len(baseline_ids),
+            last_new_ids_count,
+        )
         return {
             "kind": "ambiguous",
             "detail": (

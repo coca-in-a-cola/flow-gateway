@@ -39,6 +39,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import dataclasses
+import logging
 from pathlib import Path
 
 import uvicorn
@@ -210,6 +211,15 @@ def _parse_args(argv: list[str] | None = None) -> RuntimeOptions:
 
 
 def main(argv: list[str] | None = None) -> None:
+    # Root-logger INFO so flow_driver.py's operational milestones (contract
+    # check, baseline count, submit dispatch, poll heartbeats, final
+    # outcome) actually reach stderr -- captured by the systemd journal --
+    # instead of being silently dropped by Python's WARNING-level default.
+    # uvicorn configures its own "uvicorn.*" logger handlers separately
+    # (via its Config(log_level=...) below) and does not touch the root
+    # logger, so this call is what makes this module's own logger emit at
+    # all in production; idempotent to call more than once (e.g. tests).
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     opts = _parse_args(argv)
     asyncio.run(serve(opts))
 
