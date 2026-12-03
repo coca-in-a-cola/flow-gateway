@@ -1,0 +1,28 @@
+# --- Python ---
+__pycache__/
+*.pyc
+.pytest_cache/
+*.egg-info/
+build/
+dist/
+.venv/
+venv/
+
+# --- Secrets / local runtime material (never commit) ---
+secrets/*
+!secrets/.gitkeep
+!secrets/README.md
+config/gateway.local.toml
+*.pem
+*.key
+*.crt
+*.p12
+.env
+.env.*
+
+# --- Dev TLS material generated locally ---
+dev-certs/
+
+# --- Reports regenerated locally, not committed as a snapshot of a run ---
+.coverage
+htmlcov/

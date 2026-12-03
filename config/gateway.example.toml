@@ -1,0 +1,13 @@
+# Example gateway configuration (Slice 1).
+#
+# This is a template only: no real account IDs, paths, or secrets.
+# Copy to a git-ignored local file (e.g. config/gateway.local.toml) before
+# putting real values in it. The gateway bearer token itself is NEVER
+# stored here -- see secrets/README.md.
+
+[[accounts]]
+account_id = "primary"
+chrome_profile_dir = "/var/lib/flow-gateway/chrome-profiles/primary"
+
+# Adding a second [[accounts]] table here is rejected at load time in
+# Slice 1 with "MVP ограничен одним аккаунтом" (see AC3).
