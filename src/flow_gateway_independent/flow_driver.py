@@ -41,6 +41,7 @@ into a durable UNKNOWN that is never auto-retried.
 from __future__ import annotations
 
 import asyncio
+import base64
 import hashlib
 import json
 import threading
@@ -336,9 +337,143 @@ def _http_json(url: str, *, method: str = "GET", timeout: float = 10.0) -> Any:
 
 
 def _default_byte_fetcher(url: str) -> bytes:
-    """Fetch a signed media URL's bytes directly (no browser round-trip needed)."""
+    """Fallback, cookie-less fetch of a signed media URL's bytes.
+
+    Only used when a caller explicitly overrides ``byte_fetcher`` with
+    something other than this exact function (see
+    ``FlowBrowserBackend._fetch_bytes``) -- a real Flow signed media URL
+    requires the browser's own authenticated session/cookies, which a
+    bare ``urllib`` request never carries (confirmed live: it instead
+    silently downloads a Google sign-in HTML page, not the image). The
+    real default path is ``_fetch_bytes_via_browser`` below.
+    """
     with urllib.request.urlopen(url, timeout=30) as response:  # noqa: S310 -- URL is the provider's own signed media link
         return response.read()
+
+
+async def _fetch_bytes_via_browser(link: CdpLink, url: str) -> tuple[str, bytes]:
+    """Fetch ``url``'s bytes *inside the already-authenticated page*.
+
+    A real Flow signed media URL is only servable to the same browser
+    session that created it (cookies, not just URL-embedded signing) --
+    confirmed live: a cookie-less fetch from this process instead silently
+    downloads a Google sign-in HTML page, not the image (see
+    secrets/evidence/ incident this function fixes). Using fetch() from
+    within the page via Runtime.evaluate reuses that exact session
+    automatically; no cookie ever has to be read, copied or logged by
+    this process.
+
+    Returns (content_type, raw_bytes) -- the response's own Content-Type
+    header ("" if absent) plus the decoded body. The body is
+    base64-encoded on the page side (Runtime.evaluate is JSON-only) and
+    decoded back to raw bytes here. Callers MUST run the result through
+    _verify_image_evidence before trusting it; this function only
+    fetches, it never judges the content.
+    """
+    raw = await link.evaluate(
+        "(async () => {"
+        f"const r = await fetch({json.dumps(url)}, {{credentials: 'include'}});"
+        "if (!r.ok) { throw new Error('image fetch failed: HTTP ' + r.status); }"
+        "const contentType = r.headers.get('content-type') || '';"
+        "const buf = await r.arrayBuffer();"
+        "const bytes = new Uint8Array(buf);"
+        "let binary = '';"
+        "const CHUNK = 0x8000;"
+        "for (let i = 0; i < bytes.length; i += CHUNK) {"
+        "binary += String.fromCharCode.apply(null, bytes.subarray(i, i + CHUNK));"
+        "}"
+        "return JSON.stringify({contentType: contentType, data: btoa(binary)});"
+        "})()"
+    )
+    if not isinstance(raw, str):
+        raise FlowAmbiguousResult("in-page image fetch did not return JSON text; cannot trust the evidence bytes")
+    try:
+        parsed = json.loads(raw)
+        content_type = parsed["contentType"]
+        b64 = parsed["data"]
+    except (json.JSONDecodeError, KeyError, TypeError) as exc:
+        raise FlowAmbiguousResult(f"in-page image fetch returned unparseable JSON: {exc}") from exc
+    if not isinstance(b64, str) or not isinstance(content_type, str):
+        raise FlowAmbiguousResult("in-page image fetch result had the wrong shape; cannot trust the evidence bytes")
+    return content_type, base64.b64decode(b64)
+
+
+#: Magic-number prefixes for image formats Flow is known to return.
+#: Deliberately a positive allow-list: anything that doesn't match one of
+#: these is treated as untrustworthy evidence, never guessed into "probably
+#: fine". WEBP needs a second check (RIFF is also used by other formats),
+#: handled separately in _sniff_image_type.
+_IMAGE_MAGIC_PREFIXES: tuple[tuple[bytes, str], ...] = (
+    # 4-byte PNG prefix (not the full 8-byte \x89PNG\r\n\x1a\n signature):
+    # \x89PNG alone is already unambiguous -- no HTML/JSON/plain-text body
+    # can start with it -- and this keeps the check forgiving of any
+    # non-conformant-but-still-obviously-PNG producer upstream.
+    (b"\x89PNG", "png"),
+    (b"\xff\xd8\xff", "jpeg"),
+    (b"GIF87a", "gif"),
+    (b"GIF89a", "gif"),
+)
+
+#: Prefixes (after stripping leading whitespace, case-folded) that identify
+#: an HTML document regardless of what Content-Type claimed. This is the
+#: exact shape of the real incident this module fixes: a Google sign-in
+#: page fetched without the browser's session cookies.
+_HTML_SNIFF_PREFIXES = (b"<!doctype html", b"<html", b"<head", b"<!--")
+
+
+def _sniff_image_type(data: bytes) -> str | None:
+    """Return a short image-format name identified by data's own magic
+    bytes, or None if it doesn't match any known image signature."""
+    for prefix, name in _IMAGE_MAGIC_PREFIXES:
+        if data.startswith(prefix):
+            return name
+    if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return "webp"
+    return None
+
+
+def _looks_like_html(data: bytes) -> bool:
+    head = data[:1024].lstrip().lower()
+    return any(head.startswith(prefix) for prefix in _HTML_SNIFF_PREFIXES)
+
+
+def _verify_image_evidence(content_type: str, data: bytes) -> str:
+    """Verify fetched bytes are actually image data before anything is
+    written to disk or reported as successful evidence.
+
+    Checks both the HTTP response's own Content-Type header and the
+    bytes' own magic number -- either one lying on its own (a mislabelled
+    header, or a body that sniffs as HTML despite an image-looking
+    Content-Type) must be caught. Raises FlowAmbiguousResult (never
+    silently returns a guess) because by the time this is called a real
+    submit was already dispatched and correlated -- the generation may
+    well have succeeded upstream; only the evidence capture is in doubt,
+    and that must durably block auto-retry rather than resubmit and risk
+    a second paid generation.
+    """
+    lowered_ct = (content_type or "").split(";")[0].strip().lower()
+    if lowered_ct.startswith("text/html") or lowered_ct in ("text/plain", "application/json"):
+        raise FlowAmbiguousResult(
+            f"fetched media has a non-image Content-Type ({content_type!r}); refusing to trust it as evidence "
+            "(the generation may still have succeeded upstream -- only the evidence capture is untrustworthy)"
+        )
+    if _looks_like_html(data):
+        raise FlowAmbiguousResult(
+            "fetched media's own bytes sniff as HTML, not an image -- the classic symptom of fetching a signed "
+            "Flow media URL without the browser's session cookies; refusing to trust it as evidence"
+        )
+    sniffed = _sniff_image_type(data)
+    if sniffed is None:
+        raise FlowAmbiguousResult(
+            f"fetched media ({len(data)} bytes, Content-Type {content_type!r}) matches no known image magic-byte "
+            "signature; refusing to trust it as evidence"
+        )
+    if lowered_ct and not lowered_ct.startswith("image/"):
+        raise FlowAmbiguousResult(
+            f"fetched media's magic bytes say {sniffed!r} but Content-Type is {content_type!r} (mismatch); "
+            "refusing to trust it as evidence"
+        )
+    return sniffed
 
 
 # ---------------------------------------------------------------------------
@@ -364,6 +499,13 @@ class FlowBrowserBackend:
     cdp_link_factory: CdpLinkFactory
     evidence_dir: Path
     timeout_s: float = 90.0
+    #: ``ByteFetcher`` is a plain, synchronous ``str -> bytes`` callable
+    #: (used by tests to inject a fake double that never opens a socket).
+    #: In production this is left at its default, which this class never
+    #: calls directly -- see ``_fetch_evidence_bytes`` below, which routes
+    #: the *default* case through ``_fetch_bytes_via_browser`` instead
+    #: (the real, cookie-carrying, in-page fetch) while any explicitly
+    #: injected override still runs exactly as before.
     byte_fetcher: ByteFetcher = field(default=_default_byte_fetcher)
     #: Bounded, zero-spend readiness poll before the contract check is
     #: trusted as final. A brand-new CDP target's first
@@ -426,16 +568,23 @@ class FlowBrowserBackend:
             await self._click_submit(link)
 
             outcome = await self._correlate_new_result(link, baseline_ids, submitted_at)
+
+            if outcome["kind"] == "refused":
+                return {"status": "failed", "reason": "generation_refused", "detail": outcome["detail"]}
+            if outcome["kind"] == "ambiguous":
+                raise FlowAmbiguousResult(outcome["detail"])
+
+            # Fetch + verify evidence bytes WHILE the link/session is still
+            # open -- a real Flow signed media URL needs the same
+            # authenticated session that created it (see
+            # _fetch_bytes_via_browser), so this must happen before the
+            # `finally` below closes the tab.
+            media_id = outcome["media_id"]
+            content_type, image_bytes = await self._fetch_evidence_bytes(link, outcome["image_url"])
+            _verify_image_evidence(content_type, image_bytes)
         finally:
             await link.close()
 
-        if outcome["kind"] == "refused":
-            return {"status": "failed", "reason": "generation_refused", "detail": outcome["detail"]}
-        if outcome["kind"] == "ambiguous":
-            raise FlowAmbiguousResult(outcome["detail"])
-
-        media_id = outcome["media_id"]
-        image_bytes = self.byte_fetcher(outcome["image_url"])
         digest = hashlib.sha256(image_bytes).hexdigest()
         self.evidence_dir.mkdir(parents=True, exist_ok=True)
         evidence_path = self.evidence_dir / f"{idempotency_key}-{media_id}.bin"
@@ -455,6 +604,23 @@ class FlowBrowserBackend:
                 "confirmed_at": outcome["confirmed_at"],
             },
         }
+
+    async def _fetch_evidence_bytes(self, link: CdpLink, url: str) -> tuple[str, bytes]:
+        """Fetch the media bytes and (when available) its own Content-Type.
+
+        Routes through the real in-page authenticated fetch
+        (``_fetch_bytes_via_browser``) by default -- the only path that can
+        see Flow's session cookies without this process ever reading,
+        copying or logging them. Tests that inject a different
+        ``byte_fetcher`` (a plain, synchronous ``bytes``-only callable) get
+        an empty/unknown Content-Type here; their bytes still go through
+        the exact same magic-byte check in ``_verify_image_evidence``, so a
+        test fixture that isn't believable as an image still fails the way
+        production would.
+        """
+        if self.byte_fetcher is _default_byte_fetcher:
+            return await _fetch_bytes_via_browser(link, url)
+        return "", self.byte_fetcher(url)
 
     # -- zero-spend contract check ---------------------------------------
 

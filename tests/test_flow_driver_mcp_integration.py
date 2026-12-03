@@ -63,7 +63,7 @@ async def running_flow_gateway(tmp_path: Path, dev_tls_cert, bearer_token_file, 
         cdp_link_factory=lambda: _AsyncReturn(link),
         evidence_dir=tmp_path / "evidence",
         timeout_s=2.0,
-        byte_fetcher=lambda url: b"fake-evidence-bytes",
+        byte_fetcher=lambda url: b"\x89PNGfake-evidence-bytes",
     )
     gateway = BillingGateway(store, backend)
     mcp_server = build_mcp_server(billing_gateway=gateway)
