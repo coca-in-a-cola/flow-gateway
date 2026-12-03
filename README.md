@@ -1,4 +1,4 @@
-# Flow Gateway (independent) — Slice 1
+# Flow Gateway (independent) — Slice 1 + idempotent paid operations
 
 Independent, clean-room implementation of an MCP Flow Gateway. Built
 **exclusively** from `docs/behavioral_spec.txt`; see that document's
@@ -7,10 +7,10 @@ file layout, names, fixtures, or history from any prior/upstream
 implementation were read or reused — see the top-level task brief
 (`Task: t_ca5fa629`) for the owner's independent-project decision.
 
-## What Slice 1 proves
+## What this checkpoint proves
 
 Per `docs/behavioral_spec.txt` section 6 ("СЛЕДУЮЩИЙ ИМПЛЕМЕНТИРУЕМЫЙ СЛАЙС"),
-this slice is a minimal skeleton proving AC1–AC3 only:
+Slice 1 proves AC1–AC3 on a minimal skeleton:
 
 - **AC1** — the MCP endpoint is served only over HTTPS. A second, separate
   plain-HTTP listener never touches MCP machinery and answers every
@@ -26,18 +26,50 @@ this slice is a minimal skeleton proving AC1–AC3 only:
   message `MVP ограничен одним аккаунтом`, whether via the in-memory
   config API or a TOML file defining two accounts up front.
 
-Billing, budgets, idempotency, and real Chrome-profile automation are
-**explicitly out of scope** for this slice (spec sections 4 and 6, Slices
-2–4) and are not implemented here.
+On top of that, by the owner's explicit task brief, this checkpoint also
+implements the idempotent-paid-operation behavior of spec section 2.D /
+AC7–AC9, ahead of the budget-and-panel Slice 2:
+
+- **AC7** — a paid operation submitted through the MCP tool
+  `submit_billable_operation` with a client idempotency key is executed
+  at most once for that key; a repeat with the same key and the same
+  payload replays the stored terminal result (success *or* failure)
+  without a second execution.
+- **AC8** — a repeat with the same key but a *different* payload is
+  rejected with the exact message `конфликт идемпотентного ключа`
+  instead of being executed.
+- **AC9** — the idempotency mapping is a real SQLite file, so it survives
+  a process restart; a prior success is still a cache hit afterwards.
+- **Owner's extra requirement for this checkpoint**: an ambiguous backend
+  outcome (the paid side effect may or may not have happened — e.g. a
+  crash mid-submission, or the backend call itself signalling an
+  indeterminate result) is recorded as a durable `UNKNOWN` state and is
+  **never** retried automatically, by this process or a fresh one after
+  restart. A concurrent claim on the same key — whether a second
+  coroutine in this process or a request handled by a completely
+  separate OS process sharing the same store file — is also refused
+  rather than executed a second time.
+
+**No real paid call exists anywhere in this repository.**
+`SyntheticBillingBackend` (`src/flow_gateway_independent/billing.py`) is
+an explicit, local, in-process test double; it never calls, and never
+pretends to call, Flow generation or any other real paid upstream. Real
+browser-driven Flow automation is not implemented here — see "Next step"
+below.
+
+Budget enforcement/panel (spec Slice 2) and the real Chrome-profile
+session (spec Slice 4) remain **out of scope** for this checkpoint.
 
 ## Project layout
 
 ```
 src/flow_gateway_independent/
-  config.py    # single-account-slot config model + loader (AC3)
-  auth.py      # owner-only bearer token file loader (AC2)
-  app.py       # real MCP server + HTTPS ASGI app + plain-HTTP rejection ASGI app (AC1/AC2)
-  runtime.py   # entrypoint: runs both listeners with uvicorn, TLS on the HTTPS one
+  config.py       # single-account-slot config model + loader (AC3)
+  auth.py         # owner-only bearer token file loader (AC2)
+  idempotency.py  # durable SQLite idempotency store (AC7-AC9, durable UNKNOWN)
+  billing.py      # SyntheticBillingBackend (NOT real Flow) + BillingGateway
+  app.py          # real MCP server + HTTPS ASGI app + plain-HTTP rejection app (AC1/AC2/AC7-AC9)
+  runtime.py      # entrypoint: runs both listeners with uvicorn, TLS on the HTTPS one
 scripts/gen_dev_cert.sh   # local-dev-only self-signed cert generator (not for production)
 config/gateway.example.toml  # config template, no secrets
 secrets/README.md           # where the real bearer-token file goes (git-ignored)
@@ -94,7 +126,28 @@ inside test fixtures.
 
 ## Status
 
-This is a **local, verified development checkpoint of Slice 1 only** — it
-is explicitly **not** production-ready, not deployed, and not pushed to
-any remote. AC4–AC11 are out of scope for this slice (see
-`docs/behavioral_spec.txt` section 6).
+This is a **local, verified development checkpoint** covering Slice 1
+(AC1–AC3) plus the idempotent-paid-operation behavior (AC7–AC9, plus the
+owner's durable-UNKNOWN/no-auto-retry requirement). It is explicitly
+**not** production-ready and not deployed. AC4–AC6 and AC10–AC11 remain
+out of scope for this checkpoint (see `docs/behavioral_spec.txt` section 6).
+
+Pushed to `origin` branch `work/independent`; full git history was
+scanned with `gitleaks` immediately before each push with zero findings
+(spec section 2.E / AC10).
+
+## Next step toward a live Flow-generation driver
+
+The owner's stated priority is real Flow generation through MCP, not
+further infrastructure. The idempotency layer in this checkpoint is
+deliberately backend-agnostic: `BillingGateway.submit()` calls exactly
+one backend method, `execute(idempotency_key, payload) -> dict`. The
+concrete next step is a **Slice 4** backend implementing that same
+method against the owner's single real Chrome-profile session (spec
+section 2.B / AC4), wired in place of `SyntheticBillingBackend` — no
+change to the idempotency/conflict/concurrency guarantees above is
+required to do this. That real driver is **not implemented or attempted
+in this checkpoint**: no real paid Flow call has been made, and none of
+this repository's test output should be read as evidence that Flow
+generation works end to end. Building it requires an explicit owner
+decision on the real account/session material to drive it with.

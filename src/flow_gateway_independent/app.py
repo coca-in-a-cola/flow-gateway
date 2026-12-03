@@ -20,6 +20,8 @@ official SDK.
 
 from __future__ import annotations
 
+from typing import Any
+
 from starlette.applications import Starlette
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
@@ -27,20 +29,33 @@ from starlette.routing import Route
 from starlette.types import ASGIApp, Receive, Scope, Send
 
 from mcp.server.mcpserver import MCPServer
+from mcp.server.mcpserver.exceptions import ToolError
 
 from flow_gateway_independent.auth import GatewayBearerToken
+from flow_gateway_independent.billing import AmbiguousBackendOutcomeError, BillingGateway
+from flow_gateway_independent.idempotency import IdempotencyError
 
 #: Default Streamable HTTP mount path for the gateway's MCP endpoint.
 DEFAULT_MCP_PATH = "/mcp"
 
 
-def build_mcp_server(name: str = "flow-gateway-independent") -> MCPServer:
-    """Build the real MCP server instance for Slice 1.
+def build_mcp_server(
+    name: str = "flow-gateway-independent",
+    *,
+    billing_gateway: BillingGateway | None = None,
+) -> MCPServer:
+    """Build the real MCP server instance.
 
-    Slice 1 only has to prove the transport/auth/config skeleton (spec
-    section 6), so the only tool exposed is a trivial, side-effect-free
-    ``ping`` -- there is no billing, idempotency, or browser automation
-    wired in yet (explicitly out of scope per spec section 4/6).
+    ``ping`` is a trivial, side-effect-free liveness probe proving the
+    real MCP transport works end to end (spec section 6, Slice 1).
+
+    When ``billing_gateway`` is supplied, this also registers
+    ``submit_billable_operation`` -- the MCP-facing surface for spec
+    section 2.D / AC7-AC9 (idempotent paid operations). This tool NEVER
+    performs real Flow generation or any other real paid action: the
+    gateway passed in is wired to a synthetic backend only (see
+    ``billing.py``). Real browser-driven Flow automation remains
+    unimplemented and out of scope for this slice.
     """
     server: MCPServer = MCPServer(name=name, version="0.1.0")
 
@@ -48,6 +63,29 @@ def build_mcp_server(name: str = "flow-gateway-independent") -> MCPServer:
     def ping() -> str:
         """Trivial liveness probe tool used only to prove the real MCP transport works end to end."""
         return "pong"
+
+    if billing_gateway is not None:
+        @server.tool()
+        def submit_billable_operation(idempotency_key: str, payload: dict[str, Any]) -> dict[str, Any]:
+            """Submit a metered (paid) operation exactly once per idempotency key.
+
+            Same key + same payload replays the prior terminal result
+            without re-executing. Same key + a different payload is
+            rejected as an idempotency-key conflict. A concurrent
+            in-flight claim, or a durable UNKNOWN outcome left by a prior
+            ambiguous submission, is rejected rather than retried
+            automatically -- see docs/behavioral_spec.txt section 2.D.
+            """
+            try:
+                return billing_gateway.submit(idempotency_key, payload)
+            except (IdempotencyError, AmbiguousBackendOutcomeError) as exc:
+                # These are anticipated, deliberate refusals (conflict /
+                # in-progress / durable-unknown / ambiguous-backend), not
+                # a crash -- re-raised as ToolError so the real message
+                # text (e.g. the exact "конфликт идемпотентного ключа"
+                # phrase) reaches the MCP client's is_error result,
+                # instead of the SDK's generic crash message.
+                raise ToolError(str(exc)) from exc
 
     return server
 
