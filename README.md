@@ -126,11 +126,21 @@ inside test fixtures.
 
 ## Status
 
-This is a **local, verified development checkpoint** covering Slice 1
-(AC1–AC3) plus the idempotent-paid-operation behavior (AC7–AC9, plus the
-owner's durable-UNKNOWN/no-auto-retry requirement). It is explicitly
-**not** production-ready and not deployed. AC4–AC6 and AC10–AC11 remain
-out of scope for this checkpoint (see `docs/behavioral_spec.txt` section 6).
+This started as a **local, verified development checkpoint** covering
+Slice 1 (AC1–AC3) plus the idempotent-paid-operation behavior (AC7–AC9,
+plus the owner's durable-UNKNOWN/no-auto-retry requirement), and now also
+includes the real Flow-driving backend (`flow_driver.py`,
+`FlowBrowserBackend`) described below, which **is deployed** to one
+production host behind a real HTTPS reverse proxy — see
+`docs/slice8_production_deploy_and_live_verification.md` for the deploy
+procedure and the first independently-verified real success (real WEBP
+bytes, sha256-matched, idempotent replay proven). AC4–AC6 and AC10–AC11
+remain out of scope for this checkpoint (see `docs/behavioral_spec.txt`
+section 6). Production currently shows 1 confirmed `SUCCEEDED` call and 5
+durable `UNKNOWN` calls (never auto-retried) — see
+`docs/slice8_production_deploy_and_live_verification.md`'s conclusion:
+the evidence points at intermittent Flow-side variability, not a
+reproduced driver defect.
 
 Pushed to `origin` branch `work/independent`; full git history was
 scanned with `gitleaks` immediately before each push with zero findings
