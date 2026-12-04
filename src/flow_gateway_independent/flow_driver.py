@@ -45,6 +45,7 @@ import base64
 import hashlib
 import json
 import logging
+import re
 import threading
 import time
 import urllib.error
@@ -304,6 +305,73 @@ class UiContract:
 
 
 # ---------------------------------------------------------------------------
+# Canonical Flow project identity -- explicit allow-list of the ONLY
+# host+path shapes this module recognizes as "a specific Flow project page",
+# used by ``_verify_landed_path`` below to fix a real regression (task
+# t_ca5fa629 follow-up): the configured production URL
+# ``https://labs.google/fx/tools/flow/project/<id>`` legitimately redirects
+# to ``https://flow.google.com/project/<id>`` -- same project, same id,
+# different host AND different path shape. Comparing raw path text (the
+# prior ``2be0997`` fix) made that legitimate redirect indistinguishable
+# from the actual incident (redirect to the generic, id-less application
+# root) and rejected every real submission. Comparing the CANONICAL PROJECT
+# ID extracted from an explicit, closed set of known shapes fixes that
+# without reopening the original hole: anything that isn't exactly one of
+# these two shapes -- a different host, a path that merely contains an id
+# substring, extra trailing path segments, or a host that only superficially
+# resembles one of these two (e.g. ``flow.google.com.evil.example``,
+# rejected by exact string equality, never ``.endswith``/``in``) -- fails
+# closed. The extracted id itself is used only for an in-process equality
+# check and is never logged, printed or placed in any exception message.
+# ---------------------------------------------------------------------------
+
+#: One capturing group, deliberately permissive on character set (real
+#: project ids are opaque to this module) but anchored to end-of-path so a
+#: deceptive extra path segment after a would-be id (e.g. an attacker- or
+#: misconfiguration-controlled ``/project/<id>/../admin``-shaped landed path)
+#: can never slip through as "the same id".
+_PROJECT_ID_GROUP = r"(?P<project_id>[^/]+)"
+
+#: (hostname, compiled path pattern) -- exactly the two shapes this module
+#: treats as "a specific Flow project page". Hostname comparison is always
+#: exact-string-equality against this tuple, never a prefix/suffix/substring
+#: check, so a deceptive host cannot pass by construction.
+_KNOWN_FLOW_PROJECT_URL_SHAPES: tuple[tuple[str, "re.Pattern[str]"], ...] = (
+    ("labs.google", re.compile(rf"^/fx/tools/flow/project/{_PROJECT_ID_GROUP}$")),
+    ("flow.google.com", re.compile(rf"^/project/{_PROJECT_ID_GROUP}$")),
+)
+
+_KNOWN_FLOW_PRODUCTION_HOSTS = frozenset(host for host, _pattern in _KNOWN_FLOW_PROJECT_URL_SHAPES)
+
+
+def _is_known_flow_production_host(host: str) -> bool:
+    """Exact-equality membership test only -- never a substring/suffix
+    check -- so a deceptive host (``flow.google.com.evil.example``,
+    ``evil.example/flow.google.com``, etc.) can never be mistaken for one
+    of the real, explicitly allowed hosts."""
+    return host.lower() in _KNOWN_FLOW_PRODUCTION_HOSTS
+
+
+def _canonical_flow_project_id(host: str, path: str) -> str | None:
+    """Return the project id iff ``(host, path)`` is an EXACT match for one
+    of ``_KNOWN_FLOW_PROJECT_URL_SHAPES``; otherwise ``None``.
+
+    ``None`` covers every ambiguous or unrecognized case on purpose: an
+    unknown host, a known host whose path doesn't match that host's own
+    required shape (extra segments, missing segments, wrong prefix), or a
+    path with no id at all. Callers fail closed on ``None`` -- this
+    function never guesses.
+    """
+    normalized_path = path.rstrip("/") or "/"
+    host_key = host.lower()
+    for allowed_host, pattern in _KNOWN_FLOW_PROJECT_URL_SHAPES:
+        if host_key == allowed_host:
+            match = pattern.match(normalized_path)
+            return match.group("project_id") if match else None
+    return None
+
+
+# ---------------------------------------------------------------------------
 # CDP transport -- a minimal protocol so tests can inject a fake double that
 # never opens a socket, while production uses a real CDP WebSocket link.
 # ---------------------------------------------------------------------------
@@ -430,20 +498,38 @@ class WebSocketCdpLink:
 
         Incident fix (the 4th durable-UNKNOWN row, task t_ca5fa629 live
         diagnosis): once the document settles, this DOES now require the
-        final loaded path to still correspond to the configured project
-        path when ``expected_url`` carries one. Read-only, zero-spend,
-        live CDP inspection on ``webdock-agy`` found every open page target
-        for the configured project URL reporting the generic application
-        root instead -- i.e. the configured ``--flow-project-url`` no
-        longer resolves to the specific project at all, while this
-        module's own selector contract (composer, submit button) still
-        matches on that generic root, letting a submit get dispatched
-        against a page that was never the intended project. Comparing
-        only the *path* (never logging either URL) turns that exact drift
-        into a clean, pre-spend ``FlowProjectUrlMismatch`` instead of a
-        240s dispatch-then-ambiguous UNKNOWN. A bare root ``expected_url``
-        (no meaningful path) skips this check, so existing simple test
-        fixtures and any genuinely path-less configuration are unaffected.
+        final loaded location to still correspond to the configured
+        project when ``expected_url`` carries a meaningful path. Read-only,
+        zero-spend, live CDP inspection on ``webdock-agy`` found every open
+        page target for the configured project URL reporting the generic
+        application root instead -- i.e. the configured
+        ``--flow-project-url`` no longer resolves to the specific project
+        at all, while this module's own selector contract (composer,
+        submit button) still matches on that generic root, letting a
+        submit get dispatched against a page that was never the intended
+        project.
+
+        Regression fix (same task, follow-up): the FIRST version of this
+        check compared raw path TEXT, which also rejected the legitimate,
+        expected redirect from the configured
+        ``labs.google/fx/tools/flow/project/<id>`` to the real production
+        ``flow.google.com/project/<id>`` -- same project, different path
+        shape -- turning every real submission into a false
+        ``FlowProjectUrlMismatch``. ``_verify_landed_path`` now compares
+        CANONICAL PROJECT IDENTITY against an explicit, closed allow-list
+        of known host+path shapes (see
+        ``_KNOWN_FLOW_PROJECT_URL_SHAPES``/``_canonical_flow_project_id``)
+        instead of path text, so that one legitimate redirect is accepted
+        while a different id, an unrecognized/deceptive host, or any
+        ambiguous path still fails closed into a clean, pre-spend
+        ``FlowProjectUrlMismatch`` instead of a 240s
+        dispatch-then-ambiguous UNKNOWN. Neither URL nor the extracted id
+        is ever logged. A bare root ``expected_url`` (no meaningful path)
+        skips this check, so existing simple test fixtures and any
+        genuinely path-less configuration are unaffected; a configured
+        host outside the known production allow-list (e.g. the ``file://``
+        fixtures below) keeps the original literal path containment
+        compare, unchanged.
         """
         deadline = time.time() + timeout_s
         while time.time() < deadline:
@@ -458,26 +544,74 @@ class WebSocketCdpLink:
         raise FlowAmbiguousResult(f"tab never reached a real, loaded document within {timeout_s}s")
 
     async def _verify_landed_path(self, expected_url: str) -> None:
-        """Boolean-only path check (see ``_wait_for_load``'s docstring).
+        """Canonical-identity path check (see ``_wait_for_load``'s docstring).
 
-        Never evaluates, logs or raises with either URL's full text --
-        only each URL's own *path* component is ever compared, and only a
-        boolean verdict crosses back into Python.
+        Never evaluates, logs or raises with either URL's full text, and
+        never with the extracted project id either -- only booleans and a
+        fixed, generic message ever cross back into Python or into an
+        exception.
+
+        Two comparison modes, chosen by the CONFIGURED (``expected_url``)
+        host only -- never the landed host, which is exactly the thing an
+        attacker-influenced redirect could control:
+
+        * ``expected_url``'s host is one of the explicit, known Flow
+          production shapes (``_KNOWN_FLOW_PROJECT_URL_SHAPES``): the
+          landed page must ALSO be an exact match for one of those same
+          known shapes, and its extracted project id must equal the
+          configured one. This is a canonical-identity compare, not a
+          text compare, so the one legitimate redirect this module must
+          accept --
+          ``labs.google/fx/tools/flow/project/<id>`` ->
+          ``flow.google.com/project/<id>`` -- passes, while a different
+          id, an unrecognized/deceptive host, or a landed path that
+          doesn't exactly match its own host's required shape all fail
+          closed.
+        * Any other configured host (e.g. the ``file://`` fixtures this
+          test suite uses, or any non-production deployment) falls back
+          to the pre-existing literal path containment compare, unchanged,
+          so every pre-existing fixture keeps its exact prior behavior.
         """
-        expected_path = urllib.parse.urlsplit(expected_url).path.rstrip("/")
+        expected_parts = urllib.parse.urlsplit(expected_url)
+        expected_path = expected_parts.path.rstrip("/")
         if not expected_path:
             return  # a bare-root configured URL has nothing specific to drift away from
-        matches = await self.evaluate(
-            f"location.pathname.replace(/\\/$/, '') === {json.dumps(expected_path)} || "
-            f"location.pathname.replace(/\\/$/, '').startsWith({json.dumps(expected_path)})"
+        expected_host = (expected_parts.hostname or "").lower()
+
+        landed = json.loads(
+            await self.evaluate("JSON.stringify({host: location.hostname, path: location.pathname})")
         )
-        if not matches:
+        landed_host = str(landed.get("host", ""))
+        landed_path = str(landed.get("path", ""))
+
+        if _is_known_flow_production_host(expected_host):
+            expected_id = _canonical_flow_project_id(expected_host, expected_path)
+            landed_id = _canonical_flow_project_id(landed_host, landed_path)
+            # expected_id is normally non-None here (the configured URL is
+            # operator-controlled), but if it's somehow not an exact match
+            # for its own known host's shape, that is itself an ambiguous
+            # configuration -- fail closed rather than guess.
+            if expected_id is not None and landed_id is not None and landed_id == expected_id:
+                return
             raise FlowProjectUrlMismatch(
-                "the tab's final, settled document path does not match the configured "
-                "project path -- the configured project URL likely redirects to a generic "
-                "application root instead of the specific project; nothing was typed or "
-                "clicked on this page"
+                "the tab's final, settled document does not resolve to the same canonical "
+                "Flow project identity as the configured project URL -- fails closed on a "
+                "different id, an unrecognized/deceptive host, or an ambiguous path; nothing "
+                "was typed or clicked on this page"
             )
+
+        # Configured host is not one of the known production shapes --
+        # preserve the pre-existing literal path containment behavior
+        # (file:// test fixtures and any other non-production deployment).
+        normalized_landed_path = landed_path.rstrip("/")
+        if normalized_landed_path == expected_path or normalized_landed_path.startswith(expected_path):
+            return
+        raise FlowProjectUrlMismatch(
+            "the tab's final, settled document path does not match the configured "
+            "project path -- the configured project URL likely redirects to a generic "
+            "application root instead of the specific project; nothing was typed or "
+            "clicked on this page"
+        )
 
     async def _send(self, method: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
         async with self._lock:
