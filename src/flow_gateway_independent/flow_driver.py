@@ -69,6 +69,7 @@ _log = logging.getLogger(__name__)
 __all__ = [
     "FlowDriverError",
     "FlowAmbiguousResult",
+    "FlowComposerNotFocused",
     "FlowImageRequest",
     "FlowBrowserBackend",
     "CdpLink",
@@ -181,6 +182,28 @@ def _icon_button_js(scope_selector: str, icon_name: str, *, mode: str) -> str:
         )
     return body
 
+def _composer_focused_js() -> str:
+    """JS boolean: does real browser focus currently sit inside the
+    composer custom element (``COMPOSER_TAG``)?
+
+    Used exclusively to confirm, after a real dispatched click, that
+    focus actually moved into the composer before any text is inserted
+    (incident fix, see ``docs/slice6_composer_focus_race_fix.md`` and
+    ``FlowBrowserBackend._insert_prompt``). Deliberately checks
+    ``closest(COMPOSER_TAG)`` rather than exact-element identity: a real
+    click on a rich-text editor can focus the contenteditable host itself
+    OR leave ``document.activeElement`` pointing at whichever descendant
+    node the browser's native caret placement chose -- both are a correct
+    "focus landed in the composer" outcome.
+    """
+    return (
+        "(() => {"
+        "const a = document.activeElement;"
+        f"return !!(a && a.closest({json.dumps(COMPOSER_TAG)}));"
+        "})()"
+    )
+
+
 #: Phrases observed to name a real, post-submit provider refusal. Kept as a
 #: short, documented, extendable list rather than a single brittle string.
 _REFUSAL_PHRASES = (
@@ -205,6 +228,22 @@ class FlowAmbiguousResult(FlowDriverError):
     raises. Every other failure path returns a definite
     ``{"status": "failed", ...}`` dict instead, because nothing was
     submitted in those cases and there is nothing ambiguous to record.
+    """
+
+
+class FlowComposerNotFocused(FlowDriverError):
+    """A real click at the composer's own rect never moved real browser
+    focus into it, even after ``composer_focus_poll_timeout_s`` of bounded
+    retries (incident: see ``docs/slice6_composer_focus_race_fix.md`` --
+    the live page's prompt-box editor can match its own presence selector
+    for up to ~0.5s before it is actually focusable, a render/hydration
+    race distinct from the already-fixed submit-icon click-target drift).
+
+    Raised, and caught by ``_execute_locked``, strictly BEFORE
+    ``Input.insertText`` or the submit click are ever dispatched -- nothing
+    was sent to Flow when this is raised, so it maps to a clean, replayable
+    ``{"status": "failed", ...}``, never a durable UNKNOWN. This is the
+    one exception in this module that is not a ``FlowAmbiguousResult``.
     """
 
 
@@ -280,6 +319,15 @@ class WebSocketCdpLink:
         self._lock = asyncio.Lock()
         self._target_id = target_id
         self._debug_port = debug_port
+        #: Sanitized (query-stripped), bounded ring of observed network
+        #: requests -- host+path+resourceType only, never a signed URL,
+        #: cookie, header or body. Populated as unsolicited
+        #: ``Network.requestWillBeSent`` events arrive while any CDP call
+        #: is in flight (see ``_send``'s event branch below); read via
+        #: ``network_log_sample`` strictly for private, local diagnostics
+        #: on an ambiguous outcome -- never returned to an MCP caller.
+        self._network_log: list[dict[str, str]] = []
+        self._network_log_cap = 300
 
     @classmethod
     async def open_tab(cls, debug_port: int, url: str, *, timeout_s: float = 20.0) -> "WebSocketCdpLink":
@@ -306,6 +354,14 @@ class WebSocketCdpLink:
         websocket = await websockets.connect(ws_url, max_size=64 * 1024 * 1024)
         link = cls(websocket, target_id=target_id, debug_port=debug_port)
         await link._send("Page.enable")
+        # Read-only, best-effort: enables the sanitized diagnostic network
+        # log above. Never required for correctness -- if a vendor-locked
+        # or stripped-down CDP endpoint rejects it, the driver still works
+        # exactly as before, just without that one diagnostic.
+        try:
+            await link._send("Network.enable")
+        except Exception:
+            pass
         await link._wait_for_load(timeout_s=timeout_s, expected_url=url)
         return link
 
@@ -347,8 +403,33 @@ class WebSocketCdpLink:
                         raise FlowAmbiguousResult(f"CDP call {method} failed: {message['error']}")
                     return message.get("result", {})
                 # Any other message is an unsolicited CDP event on this
-                # target; this driver does not need event-stream handling
-                # for the operations below, so it is simply discarded.
+                # target. This driver does not need general event-stream
+                # handling, but it DOES sanitize-and-keep
+                # Network.requestWillBeSent for later, private, local
+                # diagnostics (see network_log_sample) -- never a signed
+                # URL/query, never a header, never a body.
+                if message.get("method") == "Network.requestWillBeSent":
+                    try:
+                        request = message["params"]["request"]
+                        self._network_log.append(
+                            {
+                                "method": request.get("method", ""),
+                                "url": sanitize_request_url(request.get("url", "")),
+                                "resourceType": message["params"].get("type", ""),
+                            }
+                        )
+                        if len(self._network_log) > self._network_log_cap:
+                            del self._network_log[: -self._network_log_cap]
+                    except Exception:
+                        pass  # diagnostics are best-effort; never break the real call
+
+    def network_log_sample(self, limit: int = 30) -> list[dict[str, str]]:
+        """Return up to the last ``limit`` sanitized (query-stripped)
+        network requests observed on this tab -- private, local diagnostic
+        use only (see ``docs/slice6_composer_focus_race_fix.md``); never
+        part of any MCP tool response.
+        """
+        return list(self._network_log[-limit:])
 
     async def evaluate(self, expression: str) -> Any:
         result = await self._send(
@@ -469,6 +550,22 @@ _IMAGE_MAGIC_PREFIXES: tuple[tuple[bytes, str], ...] = (
 _HTML_SNIFF_PREFIXES = (b"<!doctype html", b"<html", b"<head", b"<!--")
 
 
+def sanitize_request_url(url: str) -> str:
+    """Strip everything but scheme+host+path from a URL for diagnostics.
+
+    Deliberately drops the query string and fragment -- a Flow network
+    request's query can carry signed tokens, session identifiers or other
+    values that must never be written to a diagnostics file. Falls back to
+    a fixed placeholder on anything unparseable rather than ever risking an
+    un-sanitized value reaching disk.
+    """
+    try:
+        parsed = urllib.parse.urlsplit(url)
+        return f"{parsed.scheme}://{parsed.netloc}{parsed.path}"
+    except Exception:
+        return "<unparseable>"
+
+
 def _sniff_image_type(data: bytes) -> str | None:
     """Return a short image-format name identified by data's own magic
     bytes, or None if it doesn't match any known image signature."""
@@ -566,6 +663,23 @@ class FlowBrowserBackend:
     #: selector-count probe, never an Input event.
     contract_poll_timeout_s: float = 8.0
     contract_poll_interval_s: float = 0.5
+    #: Bounded, zero-spend retry for the composer-focus render race
+    #: (incident: docs/slice6_composer_focus_race_fix.md). A real click at
+    #: the composer's own rect, dispatched the instant the composer's
+    #: presence *selector* starts matching, measurably fails to move real
+    #: browser focus into it on the live page -- 0/6 live trials focused
+    #: with no settle time, 12/12 focused with >=0.5s. This retries the
+    #: SAME real click (never a second distinct action) until focus is
+    #: confirmed or this budget is exhausted; it never fabricates text
+    #: entry and never proceeds to the submit click without a confirmed
+    #: focus.
+    composer_focus_poll_timeout_s: float = 2.0
+    composer_focus_poll_interval_s: float = 0.2
+    #: Where sanitized (query-stripped, id-free, prompt-free) per-call
+    #: diagnostics are written on an ambiguous outcome -- never part of
+    #: any MCP response, see ``_write_ambiguous_diagnostics``. Defaults
+    #: next to ``evidence_dir`` so existing deployments get it for free.
+    diagnostics_dir: Path | None = None
     _profile_lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
 
     def execute(self, idempotency_key: str, payload: dict[str, Any]) -> dict[str, Any]:
@@ -625,7 +739,20 @@ class FlowBrowserBackend:
             submitted_at = time.time()
             _log.info("baseline key=%s media_count=%d", idempotency_key, len(baseline_ids))
 
-            await self._insert_prompt(link, request.prompt)
+            try:
+                focus_attempts = await self._insert_prompt(link, request.prompt)
+            except FlowComposerNotFocused as exc:
+                # Nothing was sent to Flow -- the composer never actually
+                # received the prompt text, so the submit click was never
+                # even attempted. A clean, replayable failure, never
+                # UNKNOWN (see FlowComposerNotFocused's own docstring).
+                _log.warning("composer focus not confirmed key=%s detail=%s", idempotency_key, exc)
+                return {
+                    "status": "failed",
+                    "reason": "composer_focus_not_confirmed",
+                    "detail": str(exc),
+                }
+            _log.info("composer focused key=%s attempts=%d", idempotency_key, focus_attempts)
             await self._click_submit(link)
             _log.info(
                 "submit dispatched key=%s prompt_chars=%d timeout_s=%.1f",
@@ -647,6 +774,14 @@ class FlowBrowserBackend:
                 return {"status": "failed", "reason": "generation_refused", "detail": outcome["detail"]}
             if outcome["kind"] == "ambiguous":
                 _log.warning("ambiguous outcome key=%s detail=%s", idempotency_key, outcome["detail"])
+                self._write_ambiguous_diagnostics(
+                    link,
+                    idempotency_key,
+                    baseline_media_count=len(baseline_ids),
+                    composer_focus_attempts=focus_attempts,
+                    submitted_at=submitted_at,
+                    detail=outcome["detail"],
+                )
                 raise FlowAmbiguousResult(outcome["detail"])
 
             # Fetch + verify evidence bytes WHILE the link/session is still
@@ -761,7 +896,21 @@ class FlowBrowserBackend:
     # -- the only paid action: insert text, click submit, both via real
     #    Input events -- exactly once each, never retried internally -----
 
-    async def _insert_prompt(self, link: CdpLink, prompt: str) -> None:
+    async def _insert_prompt(self, link: CdpLink, prompt: str) -> int:
+        """Click the composer, confirm real browser focus actually landed
+        inside it, then (and only then) insert the prompt text. Returns
+        the number of click attempts it took.
+
+        Incident fix (docs/slice6_composer_focus_race_fix.md): the live
+        page's prompt-box editor can match its own presence selector for
+        up to ~0.5s before a real click at its own rect actually moves
+        focus into it (confirmed live: 0/6 trials focused with no settle
+        time, 12/12 focused with >=0.5s). Retrying the SAME real click
+        (never a distinct action, never a guess at a different element)
+        until focus is confirmed turns that race into either a
+        self-healing retry or an honest, pre-submit, clean failure --
+        never a wasted dispatch-then-240s-timeout UNKNOWN.
+        """
         rect = await link.evaluate(
             f"(() => {{const e = document.querySelector({json.dumps(COMPOSER_SELECTOR)});"
             "if (!e) return null; const r = e.getBoundingClientRect();"
@@ -770,8 +919,23 @@ class FlowBrowserBackend:
         if rect is None:
             raise FlowAmbiguousResult("composer disappeared between the contract check and the click")
         point = json.loads(rect)
-        await link.click_at(point["x"], point["y"])
-        await link.insert_text(prompt)
+
+        deadline = time.time() + self.composer_focus_poll_timeout_s
+        attempts = 0
+        while True:
+            attempts += 1
+            await link.click_at(point["x"], point["y"])
+            focused = bool(await link.evaluate(_composer_focused_js()))
+            if focused:
+                await link.insert_text(prompt)
+                return attempts
+            if time.time() >= deadline:
+                raise FlowComposerNotFocused(
+                    f"a real click at the composer's own rect never moved browser focus into it after "
+                    f"{attempts} attempt(s) over {self.composer_focus_poll_timeout_s:.1f}s; no text was "
+                    "inserted and the submit button was never clicked"
+                )
+            await asyncio.sleep(self.composer_focus_poll_interval_s)
 
     async def _click_submit(self, link: CdpLink) -> None:
         rect = await link.evaluate(_icon_button_js(COMPOSER_TAG, SUBMIT_ICON, mode="rect"))
@@ -785,6 +949,51 @@ class FlowBrowserBackend:
         # whole method runs once per execute() call while holding
         # _profile_lock -- no internal retry path exists.
         await link.click_at(point["x"], point["y"])
+
+    def _write_ambiguous_diagnostics(
+        self,
+        link: CdpLink,
+        idempotency_key: str,
+        *,
+        baseline_media_count: int,
+        composer_focus_attempts: int,
+        submitted_at: float,
+        detail: str,
+    ) -> None:
+        """Best-effort, private, local diagnostics for the exact incident
+        class this module is most at risk of: a dispatched submit that
+        never confirms a result. Written ONLY on an ambiguous outcome,
+        never on success, and never returned to any MCP caller.
+
+        Deliberately excludes: the prompt text, any media/project id, any
+        signed URL or query string (network_log_sample already strips
+        those), any cookie or bearer token. Includes only booleans,
+        counts, timestamps and sanitized host+path+resourceType network
+        entries -- enough to diagnose the NEXT ambiguous outcome from a
+        file instead of repeating manual CDP forensics.
+        """
+        target_dir = self.diagnostics_dir or (self.evidence_dir / "diagnostics")
+        sampler = getattr(link, "network_log_sample", None)
+        network_sample = sampler() if callable(sampler) else []
+        payload = {
+            "idempotency_key": idempotency_key,
+            "baseline_media_count": baseline_media_count,
+            "composer_focus_attempts": composer_focus_attempts,
+            "submitted_at": submitted_at,
+            "written_at": time.time(),
+            "detail": detail,
+            "network_sample": network_sample,
+        }
+        try:
+            target_dir.mkdir(parents=True, exist_ok=True)
+            diag_path = target_dir / f"{idempotency_key}.json"
+            diag_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+            diag_path.chmod(0o600)
+        except Exception as exc:
+            # Diagnostics are a bonus, not a correctness requirement --
+            # never let a disk/permission problem mask the real ambiguous
+            # outcome that is about to be raised by the caller.
+            _log.warning("could not write ambiguous diagnostics key=%s: %s", idempotency_key, exc)
 
     # -- correlation: must be the result of THIS submit, or UNKNOWN ------
 

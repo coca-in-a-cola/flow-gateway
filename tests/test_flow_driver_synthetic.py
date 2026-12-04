@@ -33,6 +33,7 @@ import pytest
 from flow_gateway_independent.flow_driver import (
     AGENT_CLOSE_ICON,
     COMPOSER_SELECTOR,
+    COMPOSER_TAG,
     CREDITS_WARNING_SELECTOR,
     IMAGE_TILE_SELECTOR,
     READY_SELECTOR,
@@ -69,6 +70,17 @@ class FakeCdpLink:
     #: real value. 0 (default) means "ready" is accurate from the first
     #: check, matching every pre-existing test's assumption.
     ready_after_n_contract_checks: int = 0
+    #: Simulates the composer-focus render race (see
+    #: ``docs/slice6_composer_focus_race_fix.md``): a real click at the
+    #: composer's rect fails to move focus for this many attempts, then
+    #: succeeds on the next one. 0 (default) means the very first click
+    #: focuses it, matching every pre-existing test's assumption.
+    composer_focus_confirmed_after_n_clicks: int = 0
+    _composer_click_attempts: int = 0
+    #: Canned sanitized network sample this fake "observed" -- injectable
+    #: so a test can assert ``_write_ambiguous_diagnostics`` picks it up
+    #: and writes it out verbatim (never a real network call here).
+    fake_network_log: list[dict[str, str]] = field(default_factory=list)
     _contract_checks_done: int = 0
     _poll_index: int = 0
     _lock: threading.Lock = field(default_factory=threading.Lock)
@@ -84,6 +96,11 @@ class FakeCdpLink:
                 "agentChipOn": self.agent_chip_on,
             }
             return json.dumps(state)
+        if "activeElement" in expression and "closest" in expression and COMPOSER_TAG in expression:
+            # The composer-focus confirmation check (_composer_focused_js).
+            with self._lock:
+                self._composer_click_attempts += 1
+                return self._composer_click_attempts > self.composer_focus_confirmed_after_n_clicks
         if SUBMIT_ICON in expression and "find" in expression and "rect" not in expression.lower():
             # mode="exists" build for the submit button.
             return self.submit_present
@@ -117,6 +134,9 @@ class FakeCdpLink:
 
     async def close(self) -> None:
         self.closed = True
+
+    def network_log_sample(self, limit: int = 30) -> list[dict[str, str]]:
+        return list(self.fake_network_log[-limit:])
 
 
 def _backend(link: FakeCdpLink, evidence_dir: Path, **kwargs) -> FlowBrowserBackend:
