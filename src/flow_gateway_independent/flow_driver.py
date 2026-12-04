@@ -445,35 +445,41 @@ class WebSocketCdpLink:
         websocket = await websockets.connect(ws_url, max_size=64 * 1024 * 1024)
         link = cls(websocket, target_id=target_id, debug_port=debug_port)
         await link._send("Page.enable")
-        # SAFETY HOLD (pre-restart live review, task t_ca5fa629 follow-up):
-        # Network.enable is deliberately NOT turned on here, even though
-        # sanitize_request_url()/network_log_sample() below are written and
-        # tested to strip query strings and fragments. Query/fragment
-        # stripping alone does not make a request URL secret-free: this
-        # repo's OWN production page is
-        # "https://flow.google.com/project/<project-id>" -- the project id
-        # is a PATH segment, not a query parameter, so it survives
-        # sanitize_request_url() unchanged and would land in the
-        # diagnostics file on disk, directly contradicting this module's
-        # documented guarantee ("never contains ... any media or project
-        # id", docs/slice6_composer_focus_race_fix.md) and the owner's
-        # "secret-free diagnostics" requirement. Confirmed live via the
-        # read-only attach-only diagnostic (zero spend) against the real
-        # open tab before this hold was added.
+        # SAFETY HOLD LIFTED (task t_ca5fa629 follow-up -- root-cause work
+        # on the 6th durable UNKNOWN, ``deploy-verify-t-ca5fa629-...``):
+        # ``Network.enable`` was previously held OFF because
+        # ``sanitize_request_url()`` only stripped the query string and
+        # fragment, which does not make a request URL secret-free for this
+        # module's OWN production page -- ``https://flow.google.com/
+        # project/<project-id>`` carries the project id as a PATH segment,
+        # which would have survived the old sanitizer unchanged and landed
+        # in the diagnostics file on disk. Confirmed live on both real
+        # ambiguous incidents recorded under this hold
+        # (``evidence/diagnostics/60f39b5b-....json`` and
+        # ``.../deploy-verify-t-ca5fa629-....json``): both show
+        # ``"network_sample": []`` -- i.e. every durable UNKNOWN produced
+        # under this hold is, by construction, undiagnosable from the one
+        # signal (what request did the page actually send/receive around
+        # the submit?) that could tell an intermittent-upstream timeout
+        # apart from a real defect in this module. That is itself the
+        # concrete, observed gap this follow-up closes -- not a reproduced
+        # defect in the submit/click/focus/correlation logic, which is
+        # unchanged here.
         #
-        # Leaving this disabled is a pure no-op for every other guarantee
-        # in this module: self._network_log starts empty and is only ever
-        # appended to from a Network.requestWillBeSent event, so with the
-        # domain never enabled it stays permanently empty and
-        # network_log_sample() always returns []. The composer-focus-race
-        # fix this release exists for (_insert_prompt's retry-until-focused
-        # loop, FlowComposerNotFocused) is completely unaffected -- it does
-        # not read self._network_log. _write_ambiguous_diagnostics() still
-        # runs and still writes its private 0600 file with
-        # booleans/counts/timestamps; "network_sample" in that file is just
-        # [] until sanitize_request_url() is hardened to also redact
-        # opaque/identifier-shaped path segments (not only query/fragment)
-        # and this hold is revisited with the owner.
+        # ``sanitize_request_url()`` now also redacts any opaque,
+        # identifier-shaped PATH segment (UUID-shaped, or any other
+        # 16+-char token mixing digits into the URL-safe alphabet) via
+        # ``_is_opaque_identifier_segment()``, so the project/media id case
+        # above is covered without reopening the original hole: ordinary
+        # route words (``fx``, ``tools``, ``flow``, ``project``, ``mcp``,
+        # ...) are short and digit-free and pass through untouched. With
+        # that hardening in place, enabling ``Network.enable`` here is safe
+        # again -- every ``Network.requestWillBeSent`` entry kept in
+        # ``self._network_log`` (see ``_send`` below) and surfaced via
+        # ``network_log_sample()``/``_write_ambiguous_diagnostics()`` is
+        # already host+redacted-path+resourceType only, never a query
+        # string, fragment, cookie, header or body.
+        await link._send("Network.enable")
         try:
             await link._wait_for_load(timeout_s=timeout_s, expected_url=url)
         except FlowProjectUrlMismatch:
@@ -773,18 +779,69 @@ _IMAGE_MAGIC_PREFIXES: tuple[tuple[bytes, str], ...] = (
 _HTML_SNIFF_PREFIXES = (b"<!doctype html", b"<html", b"<head", b"<!--")
 
 
-def sanitize_request_url(url: str) -> str:
-    """Strip everything but scheme+host+path from a URL for diagnostics.
+#: One capturing group matching a canonical UUID (8-4-4-4-12 hex, the exact
+#: shape of every Flow project id and media id seen live -- e.g. the
+#: production ``--flow-project-url``'s own
+#: ``25c36588-3ff6-464d-bbcf-66b79f4031ed``, and every ``data-media-id``
+#: this module has ever read) -- case-insensitive by construction (`[a-fA-F]`).
+_UUID_SEGMENT_RE = re.compile(
+    r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+)
 
-    Deliberately drops the query string and fragment -- a Flow network
-    request's query can carry signed tokens, session identifiers or other
-    values that must never be written to a diagnostics file. Falls back to
-    a fixed placeholder on anything unparseable rather than ever risking an
-    un-sanitized value reaching disk.
+#: Any OTHER long, opaque-looking path segment: 16+ characters, drawn only
+#: from the URL-safe identifier alphabet, containing at least one digit.
+#: The digit requirement is deliberate -- it is what separates an opaque
+#: token/hash/session-id (which always mixes digits in) from an ordinary
+#: long English path word (a route name, a product/tool name, ...), which
+#: never needs a digit to read as a word and must survive unredacted for
+#: this diagnostic data to stay useful. Every known-safe path segment in
+#: this module's own allow-list (``fx``, ``tools``, ``flow``, ``project``,
+#: ``mcp``, etc.) is short AND digit-free, so none of them are touched.
+_LONG_OPAQUE_SEGMENT_RE = re.compile(r"^[A-Za-z0-9_-]{16,}$")
+
+_REDACTED_SEGMENT = "<redacted>"
+
+
+def _is_opaque_identifier_segment(segment: str) -> bool:
+    """True iff ``segment`` looks like an opaque id, never a route word.
+
+    See the two patterns' own docstrings above for exactly what counts.
+    Deliberately conservative in the SAFE direction: this only ever
+    REDACTS MORE aggressively than a bare query/fragment strip, it never
+    un-redacts something the old behavior used to hide.
+    """
+    if _UUID_SEGMENT_RE.match(segment):
+        return True
+    return bool(_LONG_OPAQUE_SEGMENT_RE.match(segment) and any(ch.isdigit() for ch in segment))
+
+
+def sanitize_request_url(url: str) -> str:
+    """Strip the query string/fragment AND any opaque identifier-shaped
+    PATH segment from a URL, for diagnostics.
+
+    Dropping the query string and fragment alone is not sufficient for
+    this module's own production traffic (task t_ca5fa629 follow-up,
+    documented at length in ``WebSocketCdpLink.open_tab``): the real
+    ``--flow-project-url`` is
+    ``https://flow.google.com/project/<project-id>`` -- the project id is
+    a PATH segment, so a query/fragment-only strip would leave it on disk
+    verbatim, and the same is true of any media id that ever appears in a
+    path. ``_is_opaque_identifier_segment`` replaces every such segment
+    with a fixed, non-identifying placeholder while leaving ordinary route
+    words (``fx``, ``tools``, ``flow``, ``project``, ``mcp``, ...) exactly
+    as they were. Falls back to a fixed placeholder on anything
+    unparseable rather than ever risking an un-sanitized value reaching
+    disk.
     """
     try:
         parsed = urllib.parse.urlsplit(url)
-        return f"{parsed.scheme}://{parsed.netloc}{parsed.path}"
+        segments = parsed.path.split("/")
+        redacted_segments = [
+            _REDACTED_SEGMENT if segment and _is_opaque_identifier_segment(segment) else segment
+            for segment in segments
+        ]
+        redacted_path = "/".join(redacted_segments)
+        return f"{parsed.scheme}://{parsed.netloc}{redacted_path}"
     except Exception:
         return "<unparseable>"
 

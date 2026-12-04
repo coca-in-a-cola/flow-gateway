@@ -137,10 +137,20 @@ procedure and the first independently-verified real success (real WEBP
 bytes, sha256-matched, idempotent replay proven). AC4–AC6 and AC10–AC11
 remain out of scope for this checkpoint (see `docs/behavioral_spec.txt`
 section 6). Production currently shows 1 confirmed `SUCCEEDED` call and 5
-durable `UNKNOWN` calls (never auto-retried) — see
-`docs/slice8_production_deploy_and_live_verification.md`'s conclusion:
-the evidence points at intermittent Flow-side variability, not a
-reproduced driver defect.
+durable `UNKNOWN` calls (never auto-retried).
+
+Slice 8's own "intermittent Flow-side variability" conclusion for those
+`UNKNOWN` rows was not actually checkable from this module's own
+evidence: `Network.enable` had been held off since `b66832f` (a prior
+sanitizer gap), so every ambiguous-outcome diagnostics file on disk shows
+`"network_sample": []`. **Slice 9** (`docs/slice9_network_diagnostics_hardening.md`)
+closes that specific, cited gap — hardens `sanitize_request_url()` to
+also redact opaque/identifier-shaped PATH segments (not just the query
+string) and re-enables `Network.enable` — so the *next* ambiguous
+outcome, if any, has real, sanitized network evidence to check that
+theory against instead of requiring fresh manual CDP forensics. It does
+not retry, replay, or claim to have explained any of the 5 existing
+`UNKNOWN` rows.
 
 Pushed to `origin` branch `work/independent`; full git history was
 scanned with `gitleaks` immediately before each push with zero findings
