@@ -121,29 +121,64 @@ MEDIA_ID_ATTRIBUTE = "data-media-id"
 
 def _icon_button_js(scope_selector: str, icon_name: str, *, mode: str) -> str:
     """A JS expression finding a ``<button>`` inside ``scope_selector`` whose
-    own ``<mat-icon>`` ligature text equals ``icon_name``.
+    own ``<mat-icon>`` ligature text equals ``icon_name``, then resolving the
+    element that will ACTUALLY receive a real mouse click at that button's
+    location.
 
     ``mode="exists"`` returns a plain boolean (safe for ``returnByValue``).
     ``mode="rect"`` returns either ``null`` or a JSON *string* of
-    ``{x, y}`` at the button's center -- deliberately pre-serialized with
-    ``JSON.stringify`` here (not a bare object) for the same
-    ``returnByValue`` reason the rest of this module already follows.
+    ``{x, y}`` at the resolved element's center -- deliberately
+    pre-serialized with ``JSON.stringify`` here (not a bare object) for the
+    same ``returnByValue`` reason the rest of this module already follows.
+
+    Click-target resolution (incident fix, see
+    ``docs/slice5_click_target_drift_fix.md``): some vendor UI revisions
+    wrap the semantic icon-button in a custom element (observed live:
+    ``<flow-generate-icon-button>``) that owns the real click handling and
+    sets the inner native ``<button>``'s own CSS to ``pointer-events:
+    none`` -- by the CSS hit-testing spec, a real click at that button's
+    own coordinates is then delivered to the nearest ancestor that does NOT
+    have ``pointer-events: none`` (confirmed live with
+    ``document.elementFromPoint`` at the button's own center), never to the
+    button itself. Blindly clicking the inner button's own
+    ``getBoundingClientRect()`` center relies on that ancestor's box
+    happening to overlap the button's box -- true by coincidence on some
+    layouts, false on others (confirmed live: the two boxes differ by
+    several px) -- which is exactly the mechanism behind a dispatched
+    submit that reaches no real control and therefore never produces a new
+    result. This walks up from the matched button (bounded at 8 hops and at
+    ``scope`` itself) to the first element whose OWN computed
+    ``pointer-events`` is not ``'none'``, and uses THAT element's rect
+    instead. For an ordinary, unwrapped button (the common case, and every
+    pre-existing test fixture) this resolves to the button itself on the
+    first iteration -- no behavior change there.
     """
     assert mode in ("exists", "rect")
+    not_found = "false" if mode == "exists" else "null"
     body = (
         "(() => {"
         f"const scope = document.querySelector({json.dumps(scope_selector)});"
-        f"if (!scope) return {'false' if mode == 'exists' else 'null'};"
+        f"if (!scope) return {not_found};"
         "const btn = [...scope.querySelectorAll('button')].find(b => {"
         "const icon = b.querySelector('mat-icon');"
         f"return icon && icon.textContent.trim() === {json.dumps(icon_name)};"
         "});"
+        f"if (!btn) return {not_found};"
+        "let target = btn; let hops = 0;"
+        "while (target && hops < 8) {"
+        "const cs = window.getComputedStyle(target);"
+        "if (cs.pointerEvents !== 'none') { break; }"
+        "if (target === scope) { target = null; break; }"
+        "target = target.parentElement; hops++;"
+        "}"
     )
     if mode == "exists":
-        body += "return !!btn;})()"
+        body += "return !!target;})()"
     else:
-        body += "if (!btn) return null; const r = btn.getBoundingClientRect();"
-        body += "return JSON.stringify({x: r.x + r.width / 2, y: r.y + r.height / 2});})()"
+        body += (
+            "if (!target) return null; const r = target.getBoundingClientRect();"
+            "return JSON.stringify({x: r.x + r.width / 2, y: r.y + r.height / 2});})()"
+        )
     return body
 
 #: Phrases observed to name a real, post-submit provider refusal. Kept as a
