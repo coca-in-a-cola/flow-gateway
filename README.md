@@ -77,6 +77,29 @@ tests/                       # real integration + unit tests (see below)
 docs/behavioral_spec.txt     # the single source of truth for this project
 ```
 
+## Reproducible development dependencies
+
+`pylock.toml` pins the runtime and `dev` dependency closure, including wheel
+hashes, for CPython 3.11 on Linux x86_64. It was generated against public PyPI
+using pip 26.3: `python -m pip --isolated lock --only-deps '.[dev]' -o pylock.toml`.
+Pip's lock support is experimental and the lock is platform-specific; regenerate
+and test it for other Python versions or platforms. The project itself and its
+build dependencies are not included in the lock.
+
+To reproduce this environment in a fresh virtual environment:
+
+```bash
+python3.11 -m venv .venv
+.venv/bin/python -m pip install 'pip==26.3'
+.venv/bin/python -m pip --isolated install -r pylock.toml
+.venv/bin/python -m pip --isolated install --no-deps -e .
+.venv/bin/python -m pip check
+.venv/bin/python -m pytest -q
+```
+
+Regenerating the lock resolves current versions; it need not reproduce the same
+lock. Installing the lock does not pin the isolated build backend dependencies.
+
 ## Running it locally (development only)
 
 ```bash
