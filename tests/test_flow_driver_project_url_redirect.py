@@ -20,6 +20,7 @@ PATH.
 
 from __future__ import annotations
 
+import asyncio
 import shutil
 import socket
 import subprocess
@@ -120,9 +121,16 @@ async def test_redirect_to_generic_root_raises_clean_mismatch(chrome_debug_port,
     import json
     import urllib.request
 
-    with urllib.request.urlopen(f"http://127.0.0.1:{chrome_debug_port}/json/list", timeout=5) as resp:
-        targets = json.loads(resp.read())
-    leftover_pages = [t for t in targets if t.get("type") == "page" and t.get("url", "").startswith(project_fixture.as_uri()[: project_fixture.as_uri().rfind("/")])]
+    # /json/close acknowledges the request before Chromium removes the target.
+    # Poll the actual target list rather than assuming removal is synchronous.
+    deadline = time.monotonic() + 5.0
+    while True:
+        with urllib.request.urlopen(f"http://127.0.0.1:{chrome_debug_port}/json/list", timeout=5) as resp:
+            targets = json.loads(resp.read())
+        leftover_pages = [t for t in targets if t.get("type") == "page" and t.get("url", "").startswith(project_fixture.as_uri()[: project_fixture.as_uri().rfind("/")])]
+        if not leftover_pages or time.monotonic() >= deadline:
+            break
+        await asyncio.sleep(0.05)
     assert leftover_pages == [], f"the mismatched tab must be closed, not left open: {leftover_pages}"
 
 
