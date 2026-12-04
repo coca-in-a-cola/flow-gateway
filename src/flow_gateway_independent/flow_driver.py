@@ -354,14 +354,35 @@ class WebSocketCdpLink:
         websocket = await websockets.connect(ws_url, max_size=64 * 1024 * 1024)
         link = cls(websocket, target_id=target_id, debug_port=debug_port)
         await link._send("Page.enable")
-        # Read-only, best-effort: enables the sanitized diagnostic network
-        # log above. Never required for correctness -- if a vendor-locked
-        # or stripped-down CDP endpoint rejects it, the driver still works
-        # exactly as before, just without that one diagnostic.
-        try:
-            await link._send("Network.enable")
-        except Exception:
-            pass
+        # SAFETY HOLD (pre-restart live review, task t_ca5fa629 follow-up):
+        # Network.enable is deliberately NOT turned on here, even though
+        # sanitize_request_url()/network_log_sample() below are written and
+        # tested to strip query strings and fragments. Query/fragment
+        # stripping alone does not make a request URL secret-free: this
+        # repo's OWN production page is
+        # "https://flow.google.com/project/<project-id>" -- the project id
+        # is a PATH segment, not a query parameter, so it survives
+        # sanitize_request_url() unchanged and would land in the
+        # diagnostics file on disk, directly contradicting this module's
+        # documented guarantee ("never contains ... any media or project
+        # id", docs/slice6_composer_focus_race_fix.md) and the owner's
+        # "secret-free diagnostics" requirement. Confirmed live via the
+        # read-only attach-only diagnostic (zero spend) against the real
+        # open tab before this hold was added.
+        #
+        # Leaving this disabled is a pure no-op for every other guarantee
+        # in this module: self._network_log starts empty and is only ever
+        # appended to from a Network.requestWillBeSent event, so with the
+        # domain never enabled it stays permanently empty and
+        # network_log_sample() always returns []. The composer-focus-race
+        # fix this release exists for (_insert_prompt's retry-until-focused
+        # loop, FlowComposerNotFocused) is completely unaffected -- it does
+        # not read self._network_log. _write_ambiguous_diagnostics() still
+        # runs and still writes its private 0600 file with
+        # booleans/counts/timestamps; "network_sample" in that file is just
+        # [] until sanitize_request_url() is hardened to also redact
+        # opaque/identifier-shaped path segments (not only query/fragment)
+        # and this hold is revisited with the owner.
         await link._wait_for_load(timeout_s=timeout_s, expected_url=url)
         return link
 
