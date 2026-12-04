@@ -70,6 +70,7 @@ __all__ = [
     "FlowDriverError",
     "FlowAmbiguousResult",
     "FlowComposerNotFocused",
+    "FlowProjectUrlMismatch",
     "FlowImageRequest",
     "FlowBrowserBackend",
     "CdpLink",
@@ -242,8 +243,30 @@ class FlowComposerNotFocused(FlowDriverError):
     Raised, and caught by ``_execute_locked``, strictly BEFORE
     ``Input.insertText`` or the submit click are ever dispatched -- nothing
     was sent to Flow when this is raised, so it maps to a clean, replayable
-    ``{"status": "failed", ...}``, never a durable UNKNOWN. This is the
-    one exception in this module that is not a ``FlowAmbiguousResult``.
+    ``{"status": "failed", ...}``, never a durable UNKNOWN. This is one of
+    two exceptions in this module that are not a ``FlowAmbiguousResult``.
+    """
+
+
+class FlowProjectUrlMismatch(FlowDriverError):
+    """The tab's final, settled document does not resolve to the
+    configured ``--flow-project-url`` path -- e.g. the configured URL
+    redirects to a generic application root instead of the specific
+    project (incident: the 4th durable-UNKNOWN row recorded under commit
+    ``b66832f``, read-only live-verified: ``composer_focus_attempts=1``
+    i.e. the slice6 fix worked correctly and nothing in this module
+    regressed, yet the page that actually received the dispatched submit
+    click was not the intended project -- confirmed by comparing every
+    live CDP page target's reported URL against the configured one, zero
+    Input events dispatched for that comparison).
+
+    Raised by ``WebSocketCdpLink._wait_for_load`` strictly BEFORE
+    ``open_tab`` returns -- i.e. before ``_wait_for_ready_contract``, the
+    cost-warning check, the baseline media read, ``Input.insertText`` or
+    the submit click are ever reached. Nothing was sent to Flow when this
+    is raised, so ``_execute_locked`` maps it to a clean, replayable
+    ``{"status": "failed", ...}``, never a durable UNKNOWN. This is one of
+    two exceptions in this module that are not a ``FlowAmbiguousResult``.
     """
 
 
@@ -383,7 +406,13 @@ class WebSocketCdpLink:
         # [] until sanitize_request_url() is hardened to also redact
         # opaque/identifier-shaped path segments (not only query/fragment)
         # and this hold is revisited with the owner.
-        await link._wait_for_load(timeout_s=timeout_s, expected_url=url)
+        try:
+            await link._wait_for_load(timeout_s=timeout_s, expected_url=url)
+        except FlowProjectUrlMismatch:
+            # Nothing was typed or clicked on this tab -- close it so a
+            # mismatched/stale target never lingers in the profile.
+            await link.close()
+            raise
         return link
 
     async def _wait_for_load(self, *, timeout_s: float, expected_url: str) -> None:
@@ -397,8 +426,24 @@ class WebSocketCdpLink:
         Deliberately does NOT require the final hostname to equal
         ``expected_url``'s hostname: a same-origin product can legitimately
         bounce through an auth/consent redirect on a different host before
-        landing. ``expected_url`` is accepted for a future, stricter check
-        but is not currently compared.
+        landing on the intended page.
+
+        Incident fix (the 4th durable-UNKNOWN row, task t_ca5fa629 live
+        diagnosis): once the document settles, this DOES now require the
+        final loaded path to still correspond to the configured project
+        path when ``expected_url`` carries one. Read-only, zero-spend,
+        live CDP inspection on ``webdock-agy`` found every open page target
+        for the configured project URL reporting the generic application
+        root instead -- i.e. the configured ``--flow-project-url`` no
+        longer resolves to the specific project at all, while this
+        module's own selector contract (composer, submit button) still
+        matches on that generic root, letting a submit get dispatched
+        against a page that was never the intended project. Comparing
+        only the *path* (never logging either URL) turns that exact drift
+        into a clean, pre-spend ``FlowProjectUrlMismatch`` instead of a
+        240s dispatch-then-ambiguous UNKNOWN. A bare root ``expected_url``
+        (no meaningful path) skips this check, so existing simple test
+        fixtures and any genuinely path-less configuration are unaffected.
         """
         deadline = time.time() + timeout_s
         while time.time() < deadline:
@@ -407,9 +452,32 @@ class WebSocketCdpLink:
             )
             parsed = json.loads(state)
             if parsed["readyState"] == "complete" and not parsed["isBlank"]:
+                await self._verify_landed_path(expected_url)
                 return
             await asyncio.sleep(0.2)
         raise FlowAmbiguousResult(f"tab never reached a real, loaded document within {timeout_s}s")
+
+    async def _verify_landed_path(self, expected_url: str) -> None:
+        """Boolean-only path check (see ``_wait_for_load``'s docstring).
+
+        Never evaluates, logs or raises with either URL's full text --
+        only each URL's own *path* component is ever compared, and only a
+        boolean verdict crosses back into Python.
+        """
+        expected_path = urllib.parse.urlsplit(expected_url).path.rstrip("/")
+        if not expected_path:
+            return  # a bare-root configured URL has nothing specific to drift away from
+        matches = await self.evaluate(
+            f"location.pathname.replace(/\\/$/, '') === {json.dumps(expected_path)} || "
+            f"location.pathname.replace(/\\/$/, '').startsWith({json.dumps(expected_path)})"
+        )
+        if not matches:
+            raise FlowProjectUrlMismatch(
+                "the tab's final, settled document path does not match the configured "
+                "project path -- the configured project URL likely redirects to a generic "
+                "application root instead of the specific project; nothing was typed or "
+                "clicked on this page"
+            )
 
     async def _send(self, method: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
         async with self._lock:
@@ -715,7 +783,18 @@ class FlowBrowserBackend:
 
     async def _execute_locked(self, idempotency_key: str, request: FlowImageRequest) -> dict[str, Any]:
         _log.info("execute start key=%s", idempotency_key)
-        link = await self.cdp_link_factory()
+        try:
+            link = await self.cdp_link_factory()
+        except FlowProjectUrlMismatch as exc:
+            # Nothing was typed or clicked -- the mismatch was caught
+            # before open_tab even returned a link. Clean, replayable
+            # failure, never UNKNOWN (see FlowProjectUrlMismatch's docstring).
+            _log.warning("project url mismatch key=%s detail=%s", idempotency_key, exc)
+            return {
+                "status": "failed",
+                "reason": "project_url_mismatch_after_redirect",
+                "detail": str(exc),
+            }
         try:
             contract = await self._wait_for_ready_contract(link)
             _log.info(
