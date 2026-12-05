@@ -1,4 +1,4 @@
-"""Local operator-managed client credentials; not connected to dispatch yet."""
+"""Local operator-managed client credentials."""
 
 from __future__ import annotations
 
@@ -42,6 +42,17 @@ class ClientRegistry:
             return {}
         if not isinstance(value, dict):
             raise ValueError("invalid client registry")
+        for client_id, record in value.items():
+            if (not isinstance(client_id, str) or not isinstance(record, dict)
+                or record.get("id") != client_id
+                or not isinstance(record.get("token_hash"), str)
+                or not re.fullmatch(r"[0-9a-f]{64}", record["token_hash"])
+                or type(record.get("enabled")) is not bool
+                or type(record.get("revoked")) is not bool
+                or not isinstance(record.get("allowed_tools"), list)
+                or not record["allowed_tools"]
+                or any(not isinstance(tool, str) or not tool for tool in record["allowed_tools"])):
+                raise ValueError("invalid client registry")
         return value
 
     def _write(self, records: dict) -> None:

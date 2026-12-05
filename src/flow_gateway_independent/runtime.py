@@ -52,6 +52,7 @@ from flow_gateway_independent.app import (
 )
 from flow_gateway_independent.auth import load_bearer_token
 from flow_gateway_independent.billing import BillingGateway, PaidBackend, SyntheticBillingBackend
+from flow_gateway_independent.client_registry import ClientRegistry
 from flow_gateway_independent.flow_driver import FlowBrowserBackend, WebSocketCdpLink
 from flow_gateway_independent.idempotency import IdempotencyStore
 
@@ -75,6 +76,7 @@ class RuntimeOptions:
     flow_project_url: str | None = None
     flow_evidence_dir: str | None = None
     flow_timeout_s: float = 90.0
+    client_registry_file: str | None = None
 
 
 def validate_backend_options(opts: RuntimeOptions) -> None:
@@ -139,7 +141,8 @@ def _build_servers(opts: RuntimeOptions) -> tuple[uvicorn.Server, uvicorn.Server
     token = load_bearer_token(opts.bearer_token_file)
     mcp_server = build_mcp_server(billing_gateway=build_billing_gateway(opts))
 
-    https_app = build_https_mcp_app(mcp_server, token, mcp_path=opts.mcp_path)
+    registry = ClientRegistry(opts.client_registry_file) if opts.client_registry_file else None
+    https_app = build_https_mcp_app(mcp_server, token, mcp_path=opts.mcp_path, registry=registry)
     https_config = uvicorn.Config(
         https_app,
         host=opts.host,
@@ -173,6 +176,7 @@ def _parse_args(argv: list[str] | None = None) -> RuntimeOptions:
     parser.add_argument("--tls-certfile", required=True)
     parser.add_argument("--tls-keyfile", required=True)
     parser.add_argument("--bearer-token-file", required=True)
+    parser.add_argument("--client-registry-file", default=None, help="Operator-configured client registry path.")
     parser.add_argument("--mcp-path", default=DEFAULT_MCP_PATH)
     parser.add_argument(
         "--backend",
@@ -193,6 +197,7 @@ def _parse_args(argv: list[str] | None = None) -> RuntimeOptions:
         tls_certfile=str(Path(args.tls_certfile)),
         tls_keyfile=str(Path(args.tls_keyfile)),
         bearer_token_file=str(Path(args.bearer_token_file)),
+        client_registry_file=str(Path(args.client_registry_file).absolute()) if args.client_registry_file else None,
         mcp_path=args.mcp_path,
         backend=args.backend,
         idempotency_db=args.idempotency_db,

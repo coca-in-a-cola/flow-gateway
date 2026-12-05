@@ -20,6 +20,7 @@ official SDK.
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import hashlib
 import json
@@ -36,10 +37,12 @@ from starlette.types import ASGIApp, Receive, Scope, Send
 
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
+from mcp.server.transport_security import TransportSecurityMiddleware, TransportSecuritySettings, DEFAULT_MAX_REQUEST_BODY_SIZE
 from mcp.types import CallToolResult, ImageContent, TextContent
 
 from flow_gateway_independent.auth import GatewayBearerToken
 from flow_gateway_independent.billing import AmbiguousBackendOutcomeError, BillingGateway
+from flow_gateway_independent.client_registry import ClientRegistry
 from flow_gateway_independent.idempotency import IdempotencyError
 from flow_gateway_independent.flow_driver import MAX_IMAGE_BYTES
 
@@ -149,9 +152,22 @@ class _BearerGateASGIMiddleware:
     аутентификации шлюза").
     """
 
-    def __init__(self, app: ASGIApp, token: GatewayBearerToken) -> None:
+    def __init__(self, app: ASGIApp, token: GatewayBearerToken,
+                 registry: ClientRegistry | None, mcp_path: str) -> None:
         self._app = app
         self._token = token
+        self._registry = registry
+        self._mcp_path = mcp_path
+        self._security = TransportSecurityMiddleware(TransportSecuritySettings(
+            allowed_hosts=["127.0.0.1:*", "localhost:*", "[::1]:*"],
+            allowed_origins=["http://127.0.0.1:*", "http://localhost:*", "http://[::1]:*"],
+        ))
+        # Probe at startup; a broken registry must not prevent owner access.
+        if registry is not None:
+            try:
+                registry.list_clients()
+            except (OSError, ValueError, UnicodeError, KeyError, TypeError):
+                pass
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] != "http":
@@ -162,7 +178,16 @@ class _BearerGateASGIMiddleware:
         raw_auth = headers.get(b"authorization", b"").decode("latin-1")
         presented = raw_auth[len("Bearer "):] if raw_auth.startswith("Bearer ") else None
 
-        if not self._token.matches(presented):
+        owner = self._token.matches(presented)
+        principal = None
+        if not owner and presented and self._registry is not None and scope.get("path") == self._mcp_path:
+            try:
+                # Read on every request under the registry's lock. Atomic replacement
+                # makes revocation visible immediately without a stale cache window.
+                principal = await asyncio.to_thread(self._registry.resolve, presented)
+            except (OSError, ValueError, UnicodeError, KeyError, TypeError):
+                pass  # fail closed without logging credentials or file contents
+        if not owner and principal is None:
             response = JSONResponse(
                 status_code=401,
                 content={
@@ -174,6 +199,50 @@ class _BearerGateASGIMiddleware:
             await response(scope, receive, send)
             return
 
+        if principal is not None and scope.get("method") == "POST":
+            security_error = await self._security.validate_request(Request(scope, receive), is_post=True)
+            if security_error is not None:
+                await security_error(scope, receive, send)
+                return
+            chunks = []
+            size = 0
+            while True:
+                message = await receive()
+                if message["type"] != "http.request":
+                    return
+                chunk = message.get("body", b"")
+                size += len(chunk)
+                if size > DEFAULT_MAX_REQUEST_BODY_SIZE:
+                    await JSONResponse({"error": "request_too_large"}, status_code=413)(scope, receive, send)
+                    return
+                chunks.append(chunk)
+                if not message.get("more_body", False):
+                    break
+            body = b"".join(chunks)
+            try:
+                request = json.loads(body)
+            except (ValueError, UnicodeError, RecursionError):
+                request = None
+            # Only a single JSON-RPC object is accepted for clients; never
+            # permit a batch or malformed envelope to bypass authorization.
+            if not isinstance(request, dict):
+                await JSONResponse({"error": "invalid_request"}, status_code=400)(scope, receive, send)
+                return
+            if request.get("method") == "tools/call":
+                params = request.get("params")
+                name = params.get("name") if isinstance(params, dict) else None
+                if not isinstance(name, str) or name not in principal["allowed_tools"]:
+                    await JSONResponse({"error": "tool_not_allowed"}, status_code=403)(scope, receive, send)
+                    return
+            sent = False
+            original_receive = receive
+            async def replay() -> dict:
+                nonlocal sent
+                if not sent:
+                    sent = True
+                    return {"type": "http.request", "body": body, "more_body": False}
+                return await original_receive()
+            receive = replay
         await self._app(scope, receive, send)
 
 
@@ -182,13 +251,14 @@ def build_https_mcp_app(
     token: GatewayBearerToken,
     *,
     mcp_path: str = DEFAULT_MCP_PATH,
+    registry: ClientRegistry | None = None,
 ) -> ASGIApp:
     """Build the ASGI app meant to be served only over TLS.
 
     Wraps the real Streamable HTTP app from the SDK with the bearer gate.
     """
     inner = mcp_server.streamable_http_app(streamable_http_path=mcp_path)
-    return _BearerGateASGIMiddleware(inner, token)
+    return _BearerGateASGIMiddleware(inner, token, registry, mcp_path)
 
 
 def build_plain_http_rejection_app(*, https_port: int, mcp_path: str = DEFAULT_MCP_PATH) -> Starlette:
