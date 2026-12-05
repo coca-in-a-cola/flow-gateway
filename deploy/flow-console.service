@@ -1,0 +1,19 @@
+[Unit]
+Description=Flow Gateway read-only operator console
+After=network.target
+
+[Service]
+Type=simple
+User=flow-gateway-python
+Group=flow-gateway-python
+# Replace RELEASE_SHA with the installed console release; do not point at the gateway's old release.
+WorkingDirectory=/opt/flow-gateway-python/releases/RELEASE_SHA
+ExecStart=/opt/flow-gateway-python/releases/RELEASE_SHA/.venv/bin/python -m flow_gateway_independent.console
+Restart=always
+RestartSec=3
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+
+[Install]
+WantedBy=multi-user.target

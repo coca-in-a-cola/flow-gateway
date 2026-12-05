@@ -127,6 +127,25 @@ loopback HTTPS listener at `127.0.0.1:18763`. The separate plain-HTTP
 listener on `127.0.0.1:18764` returns `426`; it is not the Caddy upstream.
 See the operator guide for the current topology and verification procedure.
 
+## Operator console (read-only)
+
+`python -m flow_gateway_independent.console` serves the standalone status page
+on `127.0.0.1:6081`, with `/healthz` and `/api/status.json`. The console has
+no authentication of its own: keep it loopback-only behind the existing Caddy
+HTTP basic-auth route; `/mcp` remains separate. It reads the service unit,
+`/var/lib/flow-gateway-python/clients.json`, and the SQLite ledger using
+`mode=ro`. `FLOW_CONSOLE_REGISTRY` and `FLOW_CONSOLE_LEDGER` override paths.
+Missing, inaccessible or corrupt sources are marked degraded. Calendar totals
+are UTC and subject to ledger retention; per-client limits use rolling 24-hour
+and 30-day usage windows. Recent ledger entries cannot always supply
+attribution, candidate count or size; unavailable values are shown as such.
+
+`deploy/flow-console.service` is an uninstalled template: replace `RELEASE_SHA`
+with the installed console revision, ensure its venv is prepared, then install
+and enable the unit during a separately authorized deployment. It uses the
+existing gateway service identity to read its private files. This change does
+not install, enable, or start it and does not change Caddy.
+
 ## Tests
 
 ```bash
