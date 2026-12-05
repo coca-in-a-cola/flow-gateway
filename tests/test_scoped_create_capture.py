@@ -43,6 +43,19 @@ async def test_stream_captures_buffered_and_cancelled_reply():
     await link._capture_event({'method': 'Network.loadingFailed', 'params': {'requestId': 'one'}})
     assert link.create_capture_result() == ('identified', OWN)
     assert link.create_capture_diagnostics()['responses_parsed'] == 1
+    assert link.create_capture_diagnostics()['observed_response_methods'] == ['ogiZ0b']
+
+
+@pytest.mark.asyncio
+async def test_response_method_diagnostics_exclude_payloads_and_invalid_tokens():
+    link = WebSocketCdpLink(Socket(), create_rpc_method='custom')
+    body = json.dumps([["wrb.fr", "ABC123", "secret-payload"],
+                       ["wrb.fr", "https://secret.example/id", "secret-payload"]]).encode()
+    link._capture_requests['private-id'] = {'buffer': body, 'chunks': [], 'response_seen': True}
+    diagnostic = link.create_capture_diagnostics()
+    assert diagnostic['observed_response_methods'] == ['ABC123']
+    assert 'secret' not in json.dumps(diagnostic)
+    assert 'private-id' not in json.dumps(diagnostic)
 
 
 @pytest.mark.asyncio
@@ -55,7 +68,7 @@ async def test_parse_failure_diagnostics_are_sanitized():
     command = socket.sent[-1]
     await link._capture_event({'id': command['id'], 'result': {'bufferedData': base64.b64encode(b'not json secret-value').decode()}})
     diagnostic = link.create_capture_diagnostics()
-    assert diagnostic == {'responses_seen': 1, 'responses_parsed': 0, 'base64': True, 'streamed': True, 'compressed': True, 'network_enabled_before_navigation': False, 'parse_failure_reasons': {'invalid_frame': 1}}
+    assert diagnostic == {'responses_seen': 1, 'responses_parsed': 0, 'base64': True, 'streamed': True, 'compressed': True, 'network_enabled_before_navigation': False, 'observed_response_methods': [], 'parse_failure_reasons': {'invalid_frame': 1}}
     assert 'secret-value' not in json.dumps(diagnostic)
 
 

@@ -92,17 +92,8 @@ async def test_network_enable_populates_sanitized_log(chrome_debug_port, tmp_pat
     unit tests pass in isolation), and that entry's url must already be
     query/fragment/opaque-path-segment-free.
 
-    Deliberately does NOT rely on the fixture page's OWN initial
-    navigation request: that request can start (via ``/json/new?url=``)
-    before this driver's WebSocket has even connected, let alone sent
-    ``Network.enable`` -- CDP only delivers events for requests that
-    START after the domain is enabled, so a request from before
-    ``open_tab`` returns is not guaranteed to be observed (confirmed by
-    hand against this exact fixture shape; not reproduced flaky-by-luck
-    here). The real production submit this follows up on is unaffected
-    by that same-tab-creation race: the submit click happens many
-    seconds after ``open_tab`` already returned, long after
-    ``Network.enable`` took effect.
+    This separately checks a request triggered after open_tab returns;
+    the ordering regression below covers navigation-triggered requests.
     """
     pixel_png = (
         b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x02\x00\x00\x00\x90wS"
@@ -139,3 +130,39 @@ async def test_network_enable_populates_sanitized_log(chrome_debug_port, tmp_pat
         assert "#" not in entry["url"]
         assert "should-be-stripped" not in entry["url"]
         assert set(entry) == {"method", "url", "resourceType"}
+
+
+async def test_navigation_subresource_requires_network_enabled_first(chrome_debug_port, tmp_path: Path) -> None:
+    import urllib.parse
+    import websockets
+    from flow_gateway_independent.flow_driver import _http_json
+
+    (tmp_path / "early.js").write_text("window.earlyResourceLoaded = true;", encoding="utf-8")
+    page = tmp_path / "ordered.html"
+    page.write_text('<script src="early.js"></script>', encoding="utf-8")
+    url = page.as_uri()
+
+    link = await _open_with_retry(chrome_debug_port, url)
+    try:
+        await link.evaluate("1")  # Drain events queued after Page.navigate.
+        assert await link.evaluate("window.earlyResourceLoaded") is True
+        assert link.create_capture_diagnostics()["network_enabled_before_navigation"] is True
+        assert any(e["resourceType"] == "Script" and e["url"].endswith("/early.js")
+                   for e in link.network_log_sample())
+    finally:
+        await link.close()
+
+    # Reproduce the old ordering deterministically: navigation completes before
+    # attaching and enabling Network, so CDP cannot replay its subresource.
+    target = _http_json(f"http://127.0.0.1:{chrome_debug_port}/json/new?{urllib.parse.quote(url, safe='')}", method="PUT")
+    ws = await websockets.connect(target["webSocketDebuggerUrl"])
+    late = WebSocketCdpLink(ws, target_id=target["id"], debug_port=chrome_debug_port)
+    try:
+        await late._wait_for_load(timeout_s=20, expected_url=url)
+        assert await late.evaluate("window.earlyResourceLoaded") is True
+        await late._send("Network.enable")
+        await late.evaluate("1")
+        assert not any(e["resourceType"] == "Script" for e in late.network_log_sample())
+        assert late.create_capture_diagnostics()["network_enabled_before_navigation"] is False
+    finally:
+        await late.close()

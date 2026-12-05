@@ -540,6 +540,7 @@ class WebSocketCdpLink:
         replies = list(self._capture_requests.values())
         counts: dict[str, int] = {}
         parsed = 0
+        observed_methods: set[str] = set()
         for reply in replies:
             if not reply.get("response_seen"):
                 continue
@@ -558,6 +559,12 @@ class WebSocketCdpLink:
                     if not isinstance(rows, list):
                         continue
                     reason = "method_row_missing"
+                    for row in rows:
+                        # RPC method tokens are six ASCII alphanumerics; never
+                        # persist arbitrary response strings as diagnostics.
+                        if (isinstance(row, list) and len(row) >= 3 and row[0] == "wrb.fr"
+                                and isinstance(row[1], str) and re.fullmatch(r"[A-Za-z0-9]{6}", row[1])):
+                            observed_methods.add(row[1])
                     for row in rows:
                         if not isinstance(row, list) or len(row) < 3 or row[:2] != ["wrb.fr", self._create_rpc_method]:
                             continue
@@ -586,6 +593,7 @@ class WebSocketCdpLink:
             "streamed": any(bool(r.get("streaming")) for r in replies),
             "compressed": any(bool(r.get("compressed")) for r in replies),
             "network_enabled_before_navigation": self._network_enabled_before_navigation,
+            "observed_response_methods": sorted(observed_methods),
             "parse_failure_reasons": counts,
         }
 
@@ -593,7 +601,7 @@ class WebSocketCdpLink:
     async def open_tab(cls, debug_port: int, url: str, *, timeout_s: float = 20.0, create_rpc_method: str = "ogiZ0b") -> "WebSocketCdpLink":
         import websockets
 
-        target_id = _http_json(f"http://127.0.0.1:{debug_port}/json/new?{urllib.parse.quote(url, safe='')}", method="PUT")[
+        target_id = _http_json(f"http://127.0.0.1:{debug_port}/json/new?about:blank", method="PUT")[
             "id"
         ]
         deadline = time.time() + timeout_s
@@ -649,11 +657,14 @@ class WebSocketCdpLink:
         # already host+redacted-path+resourceType only, never a query
         # string, fragment, cookie, header or body.
         await link._send("Network.enable")
+        link._network_enabled_before_navigation = True
         try:
+            navigation = await link._send("Page.navigate", {"url": url})
+            if navigation.get("errorText"):
+                raise FlowAmbiguousResult("CDP navigation failed before submission")
             await link._wait_for_load(timeout_s=timeout_s, expected_url=url)
-        except FlowProjectUrlMismatch:
-            # Nothing was typed or clicked on this tab -- close it so a
-            # mismatched/stale target never lingers in the profile.
+        except Exception:
+            # Nothing was submitted; do not leave a failed target behind.
             await link.close()
             raise
         return link
