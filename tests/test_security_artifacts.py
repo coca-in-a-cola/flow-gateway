@@ -29,3 +29,18 @@ def test_ambiguous_diagnostics_are_opaque_private_and_exclusive(tmp_path, monkey
     backend._write_ambiguous_diagnostics(None, '../escaped', baseline_media_count=1,
                                          composer_focus_attempts=1, submitted_at=1, detail='secret')
     assert victim.read_text() == 'safe'
+
+
+def test_attempt_writer_rejects_untrusted_diagnostic_strings(tmp_path):
+    backend = FlowBrowserBackend(cdp_link_factory=None, evidence_dir=tmp_path)
+    backend._write_attempt_diagnostics({
+        'idempotency_key': 'caller-secret-key',
+        'network_sample': [{'url': 'https://secret-host/media-secret-id'}],
+        'create_capture': {'unexpected': 'http://secret-host'},
+        'submit_dispatched': True,
+    })
+    path = next((tmp_path / 'diagnostics').glob('*.json'))
+    serialized = path.read_text() + path.name
+    for secret in ('http://', 'https://', 'caller-secret-key', 'media-secret-id'):
+        assert secret not in serialized
+    assert json.loads(path.read_text())['submit_dispatched'] is True

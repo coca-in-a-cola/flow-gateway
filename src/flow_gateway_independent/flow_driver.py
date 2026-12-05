@@ -281,6 +281,34 @@ class FlowProjectUrlMismatch(FlowDriverError):
     """
 
 
+def _private_diagnostics(value: Any) -> Any:
+    """Allow only bounded diagnostic primitives; never serialize arbitrary text."""
+    allowed_keys = {
+        "focus_attempts", "insertion_confirmed", "submit_dispatched", "page_states",
+        "attribution_confidence", "correlation", "new_tile_count", "reason",
+        "image_response_omitted", "create_capture", "diagnostics_unavailable",
+        "present", "hit_editor", "visible", "editable", "focused", "already_focused", "empty",
+        "x", "y", "events", "submit_present", "submit_disabled", "queue", "limit", "error",
+        "tile_count", "unavailable", "candidates_parsed", "additional_candidates",
+        "readiness_transitions", "progressive_fallback", "target_responses_seen", "post_bodies_seen",
+        "websocket_frames_seen", "responses_seen", "responses_parsed", "base64", "streamed", "observed_page_state",
+        "compressed", "network_enabled_before_navigation", "parse_failure_reasons",
+        "body_too_large", "empty_body", "invalid_frame", "method_row_missing", "invalid_payload",
+        "identity_missing_or_nonunique",
+    }
+    allowed_strings = {"focus", "focusin", "pointerdown", "mousedown", "pending", "low", "scoped",
+                       "size_limit_exceeded", "unconfirmed", "deadline_no_new_tiles", "multiple_unordered_candidates"}
+    if isinstance(value, dict):
+        return {k: _private_diagnostics(v) for k, v in value.items() if k in allowed_keys}
+    if isinstance(value, list):
+        return [_private_diagnostics(v) for v in value[:100]]
+    if value is None or type(value) in (bool, int, float):
+        return value
+    if isinstance(value, str) and value in allowed_strings:
+        return value
+    return None
+
+
 @dataclass(frozen=True)
 class FlowImageRequest:
     """Validated shape of ``payload`` for ``payload["kind"] == "flow_image"``."""
@@ -1512,7 +1540,7 @@ class FlowBrowserBackend:
             path = target / ("attempt-" + secrets.token_hex(16) + ".json")
             fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
             with os.fdopen(fd, "w", encoding="utf-8") as out:
-                json.dump(attempt, out)
+                json.dump(_private_diagnostics(attempt), out)
         except Exception:
             _log.warning("could not write attempt diagnostics")
 
