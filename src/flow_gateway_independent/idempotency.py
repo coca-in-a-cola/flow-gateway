@@ -168,7 +168,18 @@ class IdempotencyStore:
             check_same_thread=False,
         )
         self._conn.execute("PRAGMA busy_timeout = 5000")
-        self._conn.execute("PRAGMA journal_mode = WAL")
+        # Switching a fresh database to WAL may return SQLITE_BUSY immediately,
+        # even with busy_timeout, while another process initializes it.
+        deadline = time.monotonic() + 5
+        while True:
+            try:
+                self._conn.execute("PRAGMA journal_mode = WAL")
+                break
+            except sqlite3.OperationalError as exc:
+                if getattr(exc, "sqlite_errorcode", None) != sqlite3.SQLITE_BUSY or time.monotonic() >= deadline:
+                    self._conn.close()
+                    raise
+                time.sleep(0.01)
         self._conn.execute(
             """
             CREATE TABLE IF NOT EXISTS idempotency_records (
