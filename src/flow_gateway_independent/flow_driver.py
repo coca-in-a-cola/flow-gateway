@@ -1073,6 +1073,7 @@ class FlowBrowserBackend:
     #: any MCP response, see ``_write_ambiguous_diagnostics``. Defaults
     #: next to ``evidence_dir`` so existing deployments get it for free.
     diagnostics_dir: Path | None = None
+    scoped_fallback_window_s: float = 45.0
     _profile_lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
 
     def execute(self, idempotency_key: str, payload: dict[str, Any]) -> dict[str, Any]:
@@ -1444,6 +1445,7 @@ class FlowBrowserBackend:
         self, link: CdpLink, baseline_ids: set[str], submitted_at: float, attempt: dict | None = None
     ) -> dict[str, Any]:
         deadline = submitted_at + self.timeout_s
+        fallback_at = submitted_at + max(0.0, min(self.scoped_fallback_window_s, self.timeout_s / 2))
         poll_index = 0
         last_new_ids_count = 0
         while time.time() < deadline:
@@ -1474,15 +1476,20 @@ class FlowBrowserBackend:
             capture = getattr(link, "create_capture_result", None)
             scoped = callable(capture)
             state, own_id = capture() if scoped else ("unavailable", None)
-            if attempt is not None and state == "identified":
-                attempt["attribution_confidence"] = "scoped"
+            fallback = not scoped or (state != "identified" and time.time() >= fallback_at)
+            if attempt is not None:
+                if state == "identified":
+                    attempt["attribution_confidence"] = "scoped"
+                elif fallback:
+                    attempt["attribution_confidence"] = "low"
+                    attempt["progressive_fallback"] = scoped
             if state == "refused":
                 return {"kind": "refused", "detail": "Flow explicitly rejected the image request"}
             if not scoped:
                 body_text = (await link.evaluate("document.body.innerText.slice(0, 2000)")) or ""
                 if any(phrase in body_text.lower() for phrase in _REFUSAL_PHRASES):
                     return {"kind": "refused", "detail": body_text[:500]}
-            candidate = own_id if state == "identified" else (next(iter(new_ids)) if not scoped and len(new_ids) == 1 else None)
+            candidate = own_id if state == "identified" else (next(iter(new_ids)) if fallback and len(new_ids) == 1 else None)
             if candidate:
                 media_id = candidate
                 tile_selector = f"{IMAGE_TILE_SELECTOR} [{MEDIA_ID_ATTRIBUTE}=\"{media_id}\"]"
@@ -1502,7 +1509,7 @@ class FlowBrowserBackend:
                 # Tile exists but has no loaded image source yet -- still
                 # running, keep polling rather than guessing.
                 _log.debug("new tile not yet loaded elapsed_s=%.1f", time.time() - submitted_at)
-            elif not scoped and len(new_ids) > 1:
+            elif fallback and len(new_ids) > 1:
                 # More than one new tile after exactly one submit of exactly
                 # one image: correlation is not unique. Never guess which
                 # one is "ours".
@@ -1514,7 +1521,8 @@ class FlowBrowserBackend:
                     "detail": f"{len(new_ids)} new media ids appeared after one submit; cannot uniquely correlate",
                 }
 
-            await asyncio.sleep(min(2.0, max(0.0, deadline - time.time())))
+            next_poll = min(deadline, fallback_at) if scoped and not fallback and state != "identified" else deadline
+            await asyncio.sleep(min(2.0, max(0.0, next_poll - time.time())))
 
         _log.warning(
             "correlation deadline exceeded timeout_s=%.1f baseline=%d last_new_ids=%d",

@@ -78,6 +78,29 @@ async def test_scoped_identity_wins_over_grid(tmp_path, ids):
 
 
 @pytest.mark.asyncio
+async def test_pending_capture_falls_back_after_window(tmp_path):
+    link = Tiles(('pending', None), [OWN])
+    attempt = {}
+    start = time.time()
+    backend = FlowBrowserBackend(None, tmp_path, timeout_s=0.3, scoped_fallback_window_s=0.02)
+    outcome = await backend._correlate_new_result(link, set(), start, attempt)
+    assert 0.02 <= time.time() - start < 0.25
+    assert outcome['kind'] == 'succeeded'
+    assert attempt['attribution_confidence'] == 'low'
+    assert attempt['progressive_fallback'] is True
+
+
+@pytest.mark.asyncio
+async def test_fallback_without_confirmable_tile_is_ambiguous(tmp_path):
+    link = Tiles(('pending', None), [])
+    attempt = {}
+    backend = FlowBrowserBackend(None, tmp_path, timeout_s=0.05, scoped_fallback_window_s=0.01)
+    outcome = await backend._correlate_new_result(link, set(), time.time(), attempt)
+    assert outcome['kind'] == 'ambiguous'
+    assert attempt['attribution_confidence'] == 'low'
+
+
+@pytest.mark.asyncio
 async def test_rejection_is_clean(tmp_path):
     link = Tiles(('refused', None), [])
     outcome = await FlowBrowserBackend(None, tmp_path, timeout_s=0.1)._correlate_new_result(link, set(), time.time())
