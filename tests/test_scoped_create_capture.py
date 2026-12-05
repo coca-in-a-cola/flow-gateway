@@ -68,8 +68,34 @@ async def test_parse_failure_diagnostics_are_sanitized():
     command = socket.sent[-1]
     await link._capture_event({'id': command['id'], 'result': {'bufferedData': base64.b64encode(b'not json secret-value').decode()}})
     diagnostic = link.create_capture_diagnostics()
-    assert diagnostic == {'responses_seen': 1, 'responses_parsed': 0, 'base64': True, 'streamed': True, 'compressed': True, 'network_enabled_before_navigation': False, 'observed_response_methods': [], 'parse_failure_reasons': {'invalid_frame': 1}}
+    assert diagnostic == {'target_responses_seen': 1, 'post_bodies_seen': 0, 'observed_request_methods': [], 'websocket_frames_seen': 0, 'responses_seen': 1, 'responses_parsed': 0, 'base64': True, 'streamed': True, 'compressed': True, 'network_enabled_before_navigation': False, 'observed_response_methods': [], 'parse_failure_reasons': {'invalid_frame': 1}}
     assert 'secret-value' not in json.dumps(diagnostic)
+
+
+@pytest.mark.asyncio
+async def test_target_counters_and_request_methods_are_sanitized():
+    from urllib.parse import urlencode
+    link = WebSocketCdpLink(Socket())
+    link.arm_create_capture()
+    body = urlencode({'f.req': json.dumps([[['ogiZ0b', 'secret-prompt'], ['ABC123', 'secret-media'], ['ogiZ0b', 'secret-cookie'], ['secret-url', 'secret']]])})
+    for request in [
+        {'method': 'POST', 'url': 'https://flow.google.com/x/batchexecute?secret-query', 'postData': body, 'headers': {'Cookie': 'secret-cookie'}},
+        {'method': 'POST', 'url': 'https://other.invalid/secret', 'hasPostData': True},
+        {'method': 'GET', 'url': 'https://other.invalid/secret'},
+    ]:
+        await link._capture_event({'method': 'Network.requestWillBeSent', 'params': {'requestId': 'secret-id', 'request': request}})
+    for method in ('Network.responseReceived', 'Network.responseReceived', 'Network.webSocketFrameSent', 'Network.webSocketFrameReceived'):
+        await link._capture_event({'method': method, 'params': {'requestId': 'secret-id', 'response': {'payloadData': 'secret-payload'}}})
+    diagnostic = link.create_capture_diagnostics()
+    assert diagnostic['target_responses_seen'] == 2
+    assert diagnostic['post_bodies_seen'] == 2
+    assert diagnostic['observed_request_methods'] == ['ABC123', 'ogiZ0b']
+    assert diagnostic['websocket_frames_seen'] == 2
+    assert 'secret' not in json.dumps(diagnostic)
+    link.arm_create_capture()
+    diagnostic = link.create_capture_diagnostics()
+    assert diagnostic['target_responses_seen'] == diagnostic['post_bodies_seen'] == diagnostic['websocket_frames_seen'] == 0
+    assert diagnostic['observed_request_methods'] == []
 
 
 def test_framed_rejection_and_incomplete_are_distinct():

@@ -467,10 +467,18 @@ class WebSocketCdpLink:
         self._capture_armed = False
         self._capture_requests: dict[str, dict[str, Any]] = {}
         self._capture_commands: dict[int, tuple[str, str]] = {}
+        self._target_response_count = 0
+        self._post_body_count = 0
+        self._request_methods: set[str] = set()
+        self._websocket_frame_count = 0
 
     def arm_create_capture(self) -> None:
         self._capture_requests.clear()
         self._capture_commands.clear()
+        self._target_response_count = 0
+        self._post_body_count = 0
+        self._request_methods: set[str] = set()
+        self._websocket_frame_count = 0
         self._capture_armed = True
 
     async def _capture_command(self, method: str, request_id: str) -> None:
@@ -506,9 +514,31 @@ class WebSocketCdpLink:
         method = message.get("method")
         params = message.get("params", {})
         request_id = params.get("requestId")
+        if method == "Network.responseReceived":
+            self._target_response_count += 1
+        elif method in ("Network.webSocketFrameReceived", "Network.webSocketFrameSent"):
+            self._websocket_frame_count += 1
         if method == "Network.requestWillBeSent":
             request = params.get("request", {})
             url = urllib.parse.urlsplit(request.get("url", ""))
+            if request.get("method") == "POST" and (request.get("hasPostData") or "postData" in request):
+                self._post_body_count += 1
+                # Only extract the first field of batchexecute f.req rows;
+                # arbitrary request strings and payloads must never be saved.
+                post_data = request.get("postData")
+                if isinstance(post_data, str) and url.hostname == "flow.google.com" and url.path.endswith("/batchexecute"):
+                    for value in urllib.parse.parse_qs(post_data).get("f.req", []):
+                        try:
+                            batches = json.loads(value)
+                        except (ValueError, TypeError):
+                            continue
+                        if isinstance(batches, list):
+                            for batch in batches:
+                                if isinstance(batch, list):
+                                    for row in batch:
+                                        if (isinstance(row, list) and row and isinstance(row[0], str)
+                                                and re.fullmatch(r"[A-Za-z0-9]{6}", row[0])):
+                                            self._request_methods.add(row[0])
             if request.get("method") == "POST" and url.hostname == "flow.google.com" and url.path.endswith("/batchexecute") and self._create_rpc_method in urllib.parse.parse_qs(url.query).get("rpcids", [""])[0].split(","):
                 self._capture_requests[request_id] = {"buffer": b"", "chunks": []}
         reply = self._capture_requests.get(request_id)
@@ -587,6 +617,10 @@ class WebSocketCdpLink:
                     continue
             counts[reason] = counts.get(reason, 0) + 1
         return {
+            "target_responses_seen": self._target_response_count,
+            "post_bodies_seen": self._post_body_count,
+            "observed_request_methods": sorted(self._request_methods),
+            "websocket_frames_seen": self._websocket_frame_count,
             "responses_seen": sum(bool(r.get("response_seen")) for r in replies),
             "responses_parsed": parsed,
             "base64": any(bool(r.get("base64")) for r in replies),
