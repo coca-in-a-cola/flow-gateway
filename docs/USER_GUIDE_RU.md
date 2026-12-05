@@ -95,7 +95,11 @@ sudo -n python3 -c 'import sqlite3; c=sqlite3.connect("file:/var/lib/flow-gatewa
 
 Unit запускает отдельный release-каталог `/opt/flow-gateway-python/releases/<полный-git-sha>` и его `.venv`; текущая ревизия берётся из `WorkingDirectory` и `ExecStart`, не из устаревшего текста `Description`. Сверяйте `sudo -n systemctl cat flow-gateway-python.service` с git-ревизией. Для новой ревизии подготовьте отдельный каталог из проверенного git archive, проверьте хеш при переносе, создайте изолированный Python 3.11 venv, установите зависимости из `pylock.toml`, выполните `pip check` и тесты в этом окружении. Не меняйте секреты, ledger или старые release-каталоги.
 
-Для переключения сохраните резервную копию unit, обновите оба пути `WorkingDirectory` и `ExecStart` на подготовленную полную ревизию, сохранив остальные параметры и override зависимостей. Затем `sudo -n systemctl daemon-reload`, `sudo -n systemd-analyze verify /etc/systemd/system/flow-gateway-python.service`, `sudo -n systemctl restart flow-gateway-python.service`; проверьте состояние служб, журнал, внешний `401` без токена и локальный `426`. Откат — аналогичное переключение обоих путей на ранее проверенный сохранённый release с его venv, reload, restart и те же проверки. Не перезаписывайте ledger при откате. Это ручная процедура, не автоматический deploy/rollback; проверяйте диск и совместимость зависимостей до переключения.
+Для переключения сохраните резервную копию unit, обновите оба пути `WorkingDirectory` и `ExecStart` на подготовленную полную ревизию, сохранив остальные параметры и override зависимостей. Затем `sudo -n systemctl daemon-reload`, `sudo -n systemd-analyze verify /etc/systemd/system/flow-gateway-python.service`, `sudo -n systemctl restart flow-gateway-python.service`; проверьте состояние служб, журнал, внешний `401` без токена и локальный `426`.
+
+Откат: пересоберите release из `git archive <sha>`, установите зависимости из `pylock.toml` в собственный venv, проверьте его и переключите оба пути unit с reload, restart и теми же проверками; храните только один production release.
+
+Не перезаписывайте ledger при откате. Это ручная процедура, не автоматический deploy/rollback; проверяйте диск и совместимость зависимостей до переключения.
 
 ## Диагностика неполадок
 
