@@ -1592,12 +1592,8 @@ class FlowBrowserBackend:
                 # one image: correlation is not unique. Never guess which
                 # one is "ours".
                 _log.warning("multiple new ids=%d elapsed_s=%.1f", len(new_ids), time.time() - submitted_at)
-                return {
-                    "kind": "ambiguous",
-                    "new_tile_count": len(new_ids),
-                    "reason": "multiple_unordered_candidates",
-                    "detail": f"{len(new_ids)} new media ids appeared after one submit; cannot uniquely correlate",
-                }
+                # Keep observing: scoped evidence may still arrive, or the
+                # set of visible tiles may become unique before the deadline.
 
             next_poll = min(deadline, fallback_at) if scoped and not fallback and state != "identified" else deadline
             await asyncio.sleep(min(2.0, max(0.0, next_poll - time.time())))
@@ -1611,7 +1607,9 @@ class FlowBrowserBackend:
         return {
             "kind": "ambiguous",
             "new_tile_count": last_new_ids_count,
-            "reason": "deadline_no_new_tiles" if last_new_ids_count == 0 else "deadline_unloaded_tile",
+            "reason": ("deadline_no_new_tiles" if last_new_ids_count == 0 else
+                       "deadline_unloaded_tile" if last_new_ids_count == 1 else
+                       "multiple_unordered_candidates"),
             "detail": (
                 f"no confirmable new result within {self.timeout_s}s of dispatching the submit; "
                 "the real-world outcome (billed or not) cannot be determined from here"

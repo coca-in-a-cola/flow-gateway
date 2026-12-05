@@ -131,6 +131,42 @@ async def test_fallback_without_confirmable_tile_is_ambiguous(tmp_path):
 
 
 @pytest.mark.asyncio
+async def test_fallback_keeps_polling_after_multiple_tiles(tmp_path, monkeypatch):
+    import flow_gateway_independent.flow_driver as driver
+    clock = [0.0]
+    async def sleep(seconds):
+        clock[0] += seconds
+    monkeypatch.setattr(driver.time, 'time', lambda: clock[0])
+    monkeypatch.setattr(driver.asyncio, 'sleep', sleep)
+    link = Tiles(('pending', None), [OWN, OTHER])
+    backend = FlowBrowserBackend(None, tmp_path, timeout_s=10, scoped_fallback_window_s=2)
+    async def collect(_):
+        return [OWN, OTHER] if clock[0] < 6 else [OWN]
+    monkeypatch.setattr(backend, '_collect_media_ids', collect)
+    attempt = {}
+    outcome = await backend._correlate_new_result(link, set(), 0, attempt)
+    assert clock[0] == 6
+    assert outcome['kind'] == 'succeeded' and outcome['media_id'] == OWN
+    assert attempt['progressive_fallback'] is True
+
+
+@pytest.mark.asyncio
+async def test_multiple_fallback_tiles_wait_until_deadline(tmp_path, monkeypatch):
+    import flow_gateway_independent.flow_driver as driver
+    clock = [0.0]
+    async def sleep(seconds):
+        clock[0] += seconds
+    monkeypatch.setattr(driver.time, 'time', lambda: clock[0])
+    monkeypatch.setattr(driver.asyncio, 'sleep', sleep)
+    link = Tiles(('pending', None), [OWN, OTHER])
+    backend = FlowBrowserBackend(None, tmp_path, timeout_s=10, scoped_fallback_window_s=2)
+    outcome = await backend._correlate_new_result(link, set(), 0, {})
+    assert clock[0] == 10
+    assert outcome['kind'] == 'ambiguous'
+    assert outcome['reason'] == 'multiple_unordered_candidates'
+
+
+@pytest.mark.asyncio
 async def test_rejection_is_clean(tmp_path):
     link = Tiles(('refused', None), [])
     outcome = await FlowBrowserBackend(None, tmp_path, timeout_s=0.1)._correlate_new_result(link, set(), time.time())
