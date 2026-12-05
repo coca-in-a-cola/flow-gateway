@@ -218,6 +218,13 @@ class _FullFakeCdpLink:
     _poll_index: int = 0
 
     async def evaluate(self, expression: str) -> Any:
+        if "composerFocusProbe" in expression:
+            return {"present": True, "visible": True, "editable": True, "focused": True,
+                    "empty": True, "events": ["focus", "focusin"]}
+        if "composerInsertionExact" in expression:
+            return bool(self.insert_log)
+        if "composerPageState" in expression:
+            return {"tile_count": 0}
         if READY_SELECTOR in expression and "agentChipOn" in expression:
             return json.dumps({"ready": True, "composer": True, "agentChipOn": False})
         if SUBMIT_ICON in expression and "find" in expression and "rect" not in expression.lower():
@@ -292,7 +299,7 @@ def test_execute_rejects_html_evidence_via_the_real_default_fetch_path(tmp_path:
         backend.execute("live-key-html-bug", {"kind": "flow_image", "prompt": "x"})
 
     assert link.closed is True  # the tab is still cleaned up on this failure path
-    assert not evidence_dir.exists() or list(evidence_dir.iterdir()) == []
+    assert not list(evidence_dir.glob('*.bin'))
 
 
 def test_execute_accepts_real_image_evidence_via_the_real_default_fetch_path(tmp_path: Path) -> None:

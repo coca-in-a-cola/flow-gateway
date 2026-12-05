@@ -55,8 +55,7 @@ def test_composer_focus_race_is_resolved_by_retrying_the_same_click(tmp_path: Pa
 
     assert result["status"] == "succeeded"
     assert result["media_id"] == "new-media-focus-retry"
-    # 3 composer-focus clicks (2 unconfirmed + 1 confirmed) + 1 submit click.
-    assert len(link.click_log) == 4
+    assert len(link.click_log) == 1
     assert link.insert_log == ["a calm lake at dawn"]
 
 
@@ -79,10 +78,7 @@ def test_composer_focus_never_confirmed_is_a_clean_failure_not_unknown(tmp_path:
     assert result["status"] == "failed"
     assert result["reason"] == "composer_focus_not_confirmed"
     assert link.insert_log == []
-    # Every click attempt was the SAME composer click (never a submit
-    # click, never a different point).
-    assert len(link.click_log) >= 1
-    assert all(point == link.click_log[0] for point in link.click_log)
+    assert link.click_log == []
 
 
 def test_composer_focus_retry_does_not_touch_billing_or_idempotency(tmp_path: Path) -> None:
@@ -134,7 +130,7 @@ def test_empty_editor_after_insert_never_dispatches(tmp_path: Path) -> None:
     )
     assert result["status"] == "failed"
     assert result["reason"] == "composer_insertion_not_confirmed"
-    assert len(link.click_log) == 1
+    assert len(link.click_log) == 0
     assert link.closed
 
 
@@ -160,12 +156,20 @@ def test_ambiguous_outcome_writes_sanitized_private_diagnostics(tmp_path: Path) 
     assert diag_path.exists()
     assert oct(diag_path.stat().st_mode)[-3:] == "600"
     payload = json.loads(diag_path.read_text(encoding="utf-8"))
-    assert payload["idempotency_key"] == "live-key-diag-1"
     assert payload["baseline_media_count"] == 0
     assert payload["composer_focus_attempts"] == 1
-    assert payload["network_sample"] == [
-        {"method": "POST", "url": "https://flow.google.com/_/AiSandboxAngularFrontend/data/batchexecute", "resourceType": "Fetch"}
-    ]
     raw = diag_path.read_text(encoding="utf-8")
     assert "the secret prompt text" not in raw
-    assert "?" not in payload["network_sample"][0]["url"]
+    assert "https://" not in raw
+    attempt_path = next((evidence_dir / "diagnostics").glob("attempt-*.json"))
+    attempt = json.loads(attempt_path.read_text())
+    assert attempt["submit_dispatched"] is True
+    assert attempt["insertion_confirmed"] is True
+    assert len(attempt["focus_attempts"]) == 1
+    assert attempt["focus_attempts"][0]["events"] == ["focus", "focusin"]
+    assert len(attempt["page_states"]) == 3
+    assert all(state["tile_count"] == 0 for state in attempt["page_states"])
+    assert "the secret prompt text" not in attempt_path.read_text()
+    assert "https://" not in attempt_path.read_text()
+    assert "new-media" not in attempt_path.read_text()
+    assert attempt_path.stat().st_mode & 0o777 == 0o600

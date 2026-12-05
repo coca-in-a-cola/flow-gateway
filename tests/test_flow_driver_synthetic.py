@@ -87,6 +87,16 @@ class FakeCdpLink:
     _lock: threading.Lock = field(default_factory=threading.Lock)
 
     async def evaluate(self, expression: str) -> Any:
+        if "composerFocusProbe" in expression:
+            self._composer_click_attempts += 1
+            return {"present": True, "hit_editor": True, "visible": True, "editable": True,
+                    "focused": self._composer_click_attempts > self.composer_focus_confirmed_after_n_clicks,
+                    "empty": True, "x": 1, "y": 1, "events": ["focus", "focusin"]}
+        if "composerInsertionExact" in expression:
+            return self.insertion_visible and bool(self.insert_log)
+        if "composerPageState" in expression:
+            return {"submit_present": True, "submit_disabled": False, "queue": False,
+                    "limit": False, "error": False, "tile_count": 0}
         if "composerInsertionNonEmpty" in expression:
             return self.insertion_visible and bool(self.insert_log)
         if READY_SELECTOR in expression and "agentChipOn" in expression:
@@ -180,7 +190,7 @@ def test_successful_submission_is_uniquely_correlated_and_clicks_exactly_once(tm
     # One real Input click to focus the composer, one real Input click on
     # the submit button -- exactly two dispatched clicks, never a second
     # submit click.
-    assert len(link.click_log) == 2
+    assert len(link.click_log) == 1
     assert link.insert_log == ["a calm lake at dawn"]
     assert Path(result["evidence_path"]).read_bytes() == b"\x89PNGfakebytesforatest"
     assert result["evidence_sha256"]
@@ -197,7 +207,7 @@ def test_no_new_result_within_timeout_is_ambiguous_not_a_guessed_success(tmp_pat
 
     # The composer-focus click and the one submit click did happen -- the
     # ambiguity is entirely about the RESULT, not about re-clicking.
-    assert len(link.click_log) == 2
+    assert len(link.click_log) == 1
 
 
 def test_two_new_results_after_one_submit_is_ambiguous_never_guessed(tmp_path: Path) -> None:
@@ -333,7 +343,7 @@ def test_concurrent_execute_calls_never_double_submit_on_one_profile(tmp_path: P
     # (composer focus + submit) -- never more, and never interleaved with
     # another call's clicks because the profile lock holds for the whole
     # call duration.
-    assert len(link.click_log) == total_calls * 2
+    assert len(link.click_log) == total_calls
 
 
 def test_operational_milestones_are_logged_for_a_successful_submission(
@@ -356,8 +366,9 @@ def test_operational_milestones_are_logged_for_a_successful_submission(
     assert any("contract" in m and "ready=True" in m for m in messages)
     assert any("baseline" in m and "media_count=0" in m for m in messages)
     assert any("submit dispatched" in m for m in messages)
-    assert any("new result loaded" in m and "new-media-logged" in m for m in messages)
-    assert any("evidence saved" in m and "new-media-logged" in m for m in messages)
+    assert any("new result loaded" in m for m in messages)
+    assert all("new-media-logged" not in m for m in messages)
+    assert any("evidence saved" in m for m in messages)
     # The prompt text itself must never appear in any log record.
     assert not any("secret-prompt-text" in m for m in messages)
 

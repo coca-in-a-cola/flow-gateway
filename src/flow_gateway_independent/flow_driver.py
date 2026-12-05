@@ -990,6 +990,7 @@ class FlowBrowserBackend:
                 "reason": "project_url_mismatch_after_redirect",
                 "detail": str(exc),
             }
+        attempt = {"focus_attempts": [], "insertion_confirmed": False, "submit_dispatched": False, "page_states": []}
         try:
             contract = await self._wait_for_ready_contract(link)
             _log.info(
@@ -1035,7 +1036,13 @@ class FlowBrowserBackend:
             _log.info("baseline key=%s media_count=%d", idempotency_key, len(baseline_ids))
 
             try:
-                focus_attempts = await self._insert_prompt(link, request.prompt)
+                focus_attempts = await asyncio.wait_for(
+                    self._insert_prompt(link, request.prompt, attempt),
+                    timeout=max(1.0, self.composer_focus_poll_timeout_s + 2.0),
+                )
+            except (asyncio.TimeoutError, FlowAmbiguousResult):
+                return {"status": "failed", "reason": "composer_input_unconfirmed",
+                        "detail": "composer input could not be confirmed; submit was not clicked"}
             except FlowComposerNotFocused as exc:
                 # Nothing was sent to Flow -- the composer never actually
                 # received the prompt text, so the submit click was never
@@ -1054,7 +1061,15 @@ class FlowBrowserBackend:
                     "detail": "editor remained empty after insertion; submit was not clicked",
                 }
             _log.info("composer focused key=%s attempts=%d", idempotency_key, focus_attempts)
+            await self._capture_attempt_page(link, attempt)
+            from .composer_probe import insertion_js
+            if not await link.evaluate(insertion_js(request.prompt)):
+                attempt["insertion_confirmed"] = False
+                return {"status": "failed", "reason": "composer_insertion_not_confirmed",
+                        "detail": "editor content changed before submit; submit was not clicked"}
             await self._click_submit(link)
+            attempt["submit_dispatched"] = True
+            await self._capture_attempt_page(link, attempt)
             _log.info(
                 "submit dispatched key=%s prompt_chars=%d timeout_s=%.1f",
                 idempotency_key,
@@ -1094,6 +1109,9 @@ class FlowBrowserBackend:
             content_type, image_bytes = await self._fetch_evidence_bytes(link, outcome["image_url"])
             _verify_image_evidence(content_type, image_bytes)
         finally:
+            if attempt["submit_dispatched"]:
+                await self._capture_attempt_page(link, attempt)
+            self._write_attempt_diagnostics(attempt)
             await link.close()
 
         digest = hashlib.sha256(image_bytes).hexdigest()
@@ -1102,9 +1120,8 @@ class FlowBrowserBackend:
         evidence_path.write_bytes(image_bytes)
         evidence_path.chmod(0o600)
         _log.info(
-            "evidence saved key=%s media_id=%s bytes=%d sha256=%s",
+            "evidence saved key=%s bytes=%d sha256=%s",
             idempotency_key,
-            media_id,
             len(image_bytes),
             digest,
         )
@@ -1197,53 +1214,57 @@ class FlowBrowserBackend:
     # -- the only paid action: insert text, click submit, both via real
     #    Input events -- exactly once each, never retried internally -----
 
-    async def _insert_prompt(self, link: CdpLink, prompt: str) -> int:
-        """Click the composer, confirm real browser focus actually landed
-        inside it, then (and only then) insert the prompt text. Returns
-        the number of click attempts it took.
+    async def _insert_prompt(self, link: CdpLink, prompt: str, attempt: dict | None = None) -> int:
+        from .composer_probe import focus_js, insertion_js
 
-        Incident fix (docs/slice6_composer_focus_race_fix.md): the live
-        page's prompt-box editor can match its own presence selector for
-        up to ~0.5s before a real click at its own rect actually moves
-        focus into it (confirmed live: 0/6 trials focused with no settle
-        time, 12/12 focused with >=0.5s). Retrying the SAME real click
-        (never a distinct action, never a guess at a different element)
-        until focus is confirmed turns that race into either a
-        self-healing retry or an honest, pre-submit, clean failure --
-        never a wasted dispatch-then-240s-timeout UNKNOWN.
-        """
-        rect = await link.evaluate(
-            f"(() => {{const e = document.querySelector({json.dumps(COMPOSER_SELECTOR)});"
-            "if (!e) return null; const r = e.getBoundingClientRect();"
-            "return JSON.stringify({x: r.x + r.width / 2, y: r.y + r.height / 2});})()"
-        )
-        if rect is None:
-            raise FlowAmbiguousResult("composer disappeared between the contract check and the click")
-        point = json.loads(rect)
-
-        deadline = time.time() + self.composer_focus_poll_timeout_s
-        attempts = 0
+        attempt = attempt if attempt is not None else {"focus_attempts": [], "insertion_confirmed": False}
+        deadline = time.monotonic() + self.composer_focus_poll_timeout_s
         while True:
-            attempts += 1
-            await link.click_at(point["x"], point["y"])
-            focused = bool(await link.evaluate(_composer_focused_js()))
-            if focused:
-                await link.insert_text(prompt)
-                inserted = await link.evaluate(
-                    "(() => { /* composerInsertionNonEmpty */ "
-                    f"const e = document.querySelector({json.dumps(COMPOSER_SELECTOR)});"
-                    "return !!(e && (e.innerText || e.textContent || '').trim());})()"
-                )
-                if not inserted:
+            state = await link.evaluate(focus_js())
+            # Never persist arbitrary page-provided strings or attributes.
+            record: dict[str, Any] = {k: bool(state.get(k)) for k in ("present", "hit_editor", "visible", "editable", "focused", "already_focused", "empty")}
+            for k in ("x", "y"):
+                value = state.get(k)
+                record[k] = value if isinstance(value, (int, float)) and not isinstance(value, bool) else None
+            record["events"] = [x for x in state.get("events", []) if x in ("pointerdown", "mousedown", "focus", "focusin")][:16]
+            attempt["focus_attempts"].append(record)
+            if (record["visible"] and record["editable"] and record["focused"]
+                    and (record["already_focused"] or "focus" in record["events"])):
+                # Refuse stale text rather than accidentally submitting a mixture.
+                if not record["empty"]:
                     raise FlowPromptNotInserted()
-                return attempts
-            if time.time() >= deadline:
-                raise FlowComposerNotFocused(
-                    f"a real click at the composer's own rect never moved browser focus into it after "
-                    f"{attempts} attempt(s) over {self.composer_focus_poll_timeout_s:.1f}s; no text was "
-                    "inserted and the submit button was never clicked"
-                )
+                await link.insert_text(prompt)
+                attempt["insertion_confirmed"] = bool(await link.evaluate(insertion_js(prompt)))
+                if not attempt["insertion_confirmed"]:
+                    raise FlowPromptNotInserted()
+                return len(attempt["focus_attempts"])
+            if time.monotonic() >= deadline or len(attempt["focus_attempts"]) >= 20:
+                raise FlowComposerNotFocused("editor focus not confirmed within budget; nothing submitted")
             await asyncio.sleep(self.composer_focus_poll_interval_s)
+
+    async def _capture_attempt_page(self, link: CdpLink, attempt: dict) -> None:
+        from .composer_probe import page_state_js
+        try:
+            state = await link.evaluate(page_state_js())
+            record = {k: bool(state.get(k)) for k in ("submit_present", "submit_disabled", "queue", "limit", "error")}
+            count = state.get("tile_count")
+            record["tile_count"] = count if type(count) is int and count >= 0 else None
+            attempt["page_states"].append(record)
+        except Exception:
+            attempt["page_states"].append({"unavailable": True})
+
+    def _write_attempt_diagnostics(self, attempt: dict) -> None:
+        import uuid
+        import os
+        try:
+            target = self.diagnostics_dir or (self.evidence_dir / "diagnostics")
+            target.mkdir(parents=True, exist_ok=True)
+            path = target / ("attempt-" + uuid.uuid4().hex + ".json")
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as out:
+                json.dump(attempt, out)
+        except Exception:
+            _log.warning("could not write attempt diagnostics")
 
     async def _click_submit(self, link: CdpLink) -> None:
         rect = await link.evaluate(_icon_button_js(COMPOSER_TAG, SUBMIT_ICON, mode="rect"))
@@ -1281,16 +1302,11 @@ class FlowBrowserBackend:
         file instead of repeating manual CDP forensics.
         """
         target_dir = self.diagnostics_dir or (self.evidence_dir / "diagnostics")
-        sampler = getattr(link, "network_log_sample", None)
-        network_sample = sampler() if callable(sampler) else []
         payload = {
-            "idempotency_key": idempotency_key,
             "baseline_media_count": baseline_media_count,
             "composer_focus_attempts": composer_focus_attempts,
             "submitted_at": submitted_at,
             "written_at": time.time(),
-            "detail": detail,
-            "network_sample": network_sample,
         }
         try:
             target_dir.mkdir(parents=True, exist_ok=True)
@@ -1347,12 +1363,12 @@ class FlowBrowserBackend:
                 )
                 if loaded:
                     _log.info(
-                        "new result loaded media_id=%s elapsed_s=%.1f", media_id, time.time() - submitted_at
+                        "new result loaded elapsed_s=%.1f", time.time() - submitted_at
                     )
                     return {"kind": "succeeded", "media_id": media_id, "image_url": loaded, "confirmed_at": time.time()}
                 # Tile exists but has no loaded image source yet -- still
                 # running, keep polling rather than guessing.
-                _log.debug("new tile not yet loaded media_id=%s elapsed_s=%.1f", media_id, time.time() - submitted_at)
+                _log.debug("new tile not yet loaded elapsed_s=%.1f", time.time() - submitted_at)
             elif len(new_ids) > 1:
                 # More than one new tile after exactly one submit of exactly
                 # one image: correlation is not unique. Never guess which

@@ -121,7 +121,7 @@ async def test_real_mcp_client_drives_flow_browser_backend_to_one_correlated_res
             assert '"status":"succeeded"' in text.replace(" ", "")
             assert "mcp-local-media-1" in text
             # Exactly one real Input click sequence: composer focus + submit.
-            assert len(running_flow_gateway["link"].click_log) == 2
+            assert len(running_flow_gateway["link"].click_log) == 1
 
             # AC7 over the real transport, now proven against the real
             # FlowBrowserBackend class too: same key/payload replays
@@ -133,4 +133,4 @@ async def test_real_mcp_client_drives_flow_browser_backend_to_one_correlated_res
             )
             assert is_error is False
             assert '"idempotent_replay":true' in text.replace(" ", "")
-            assert len(running_flow_gateway["link"].click_log) == 2, "a replay must never click again"
+            assert len(running_flow_gateway["link"].click_log) == 1, "a replay must never click again"
