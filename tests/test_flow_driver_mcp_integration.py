@@ -16,6 +16,9 @@ No real Flow/Chrome/CDP traffic occurs anywhere in this file.
 
 from __future__ import annotations
 
+import base64
+import hashlib
+import json
 from pathlib import Path
 from typing import AsyncIterator
 
@@ -32,6 +35,9 @@ from flow_gateway_independent.flow_driver import FlowBrowserBackend
 from flow_gateway_independent.idempotency import IdempotencyStore
 from tests.conftest import dev_ssl_context
 from tests.test_flow_driver_synthetic import FakeCdpLink, _AsyncReturn
+
+_TINY_WEBP = base64.b64decode("UklGRiIAAABXRUJQVlA4IBYAAAAwAQCdASoBAAEADsD+JaQAA3AAAAAA")
+WEBP = b"RIFF" + (60_000 - 8).to_bytes(4, "little") + _TINY_WEBP[8:] + b"JUNK" + (60_000 - len(_TINY_WEBP) - 8).to_bytes(4, "little") + bytes(60_000 - len(_TINY_WEBP) - 8)
 
 
 async def _call(session: ClientSession, idempotency_key: str, payload: dict) -> tuple[bool, str]:
@@ -63,7 +69,7 @@ async def running_flow_gateway(tmp_path: Path, dev_tls_cert, bearer_token_file, 
         cdp_link_factory=lambda: _AsyncReturn(link),
         evidence_dir=tmp_path / "evidence",
         timeout_s=2.0,
-        byte_fetcher=lambda url: b"\x89PNGfake-evidence-bytes",
+        byte_fetcher=lambda url: WEBP,
     )
     gateway = BillingGateway(store, backend)
     mcp_server = build_mcp_server(billing_gateway=gateway)
@@ -92,6 +98,7 @@ async def running_flow_gateway(tmp_path: Path, dev_tls_cert, bearer_token_file, 
             "token_value": bearer_token_value,
             "link": link,
             "store": store,
+            "backend": backend,
         }
     finally:
         server.should_exit = True
@@ -112,14 +119,24 @@ async def test_real_mcp_client_drives_flow_browser_backend_to_one_correlated_res
         async with ClientSession(read_stream, write_stream) as session:
             await session.initialize()
 
-            is_error, text = await _call(
-                session,
-                "mcp-local-flow-key-1",
-                {"kind": "flow_image", "prompt": "a synthetic test prompt, no real browser involved"},
-            )
-            assert is_error is False, text
-            assert '"status":"succeeded"' in text.replace(" ", "")
-            assert "mcp-local-media-1" in text
+            result = await session.call_tool("submit_billable_operation", {
+                "idempotency_key": "mcp-local-flow-key-1",
+                "payload": {"kind": "flow_image", "prompt": "a synthetic test prompt, no real browser involved"},
+            })
+            assert result.is_error is False
+            assert [b.type for b in result.content] == ["image", "text"]
+            image, text_block = result.content
+            assert image.mime_type == "image/webp"
+            decoded = base64.b64decode(image.data, validate=True)
+            assert decoded == WEBP and len(decoded) == 60_000
+            text = text_block.text
+            metadata = json.loads(text)
+            assert metadata["sha256"] == hashlib.sha256(decoded).hexdigest()
+            assert metadata["byte_size"] == len(decoded)
+            assert metadata["mime_type"] == "image/webp"
+            assert metadata["additional_candidates"] == 0
+            assert metadata["status"] == "succeeded"
+            assert all(s not in text for s in ("mcp-local-media-1", "mcp-local-flow-key-1", "http", "synthetic test prompt"))
             # Exactly one real Input click sequence: composer focus + submit.
             assert len(running_flow_gateway["link"].click_log) == 1
 

@@ -217,6 +217,10 @@ _REFUSAL_PHRASES = (
 )
 
 
+# Caps base64 image content at 4 MiB (plus a small metadata block).
+MAX_IMAGE_BYTES = 3 * 1024 * 1024
+
+
 class FlowDriverError(Exception):
     """Base class for every error this module raises."""
 
@@ -1343,6 +1347,8 @@ class FlowBrowserBackend:
             # `finally` below closes the tab.
             media_id = outcome["media_id"]
             image_bytes = outcome["image_bytes"]
+            if len(image_bytes) > MAX_IMAGE_BYTES:
+                attempt["image_response_omitted"] = "size_limit_exceeded"
         finally:
             if attempt["submit_dispatched"]:
                 await self._capture_attempt_page(link, attempt)
@@ -1373,6 +1379,8 @@ class FlowBrowserBackend:
             "evidence_path": str(evidence_path),
             "evidence_sha256": digest,
             "evidence_bytes": len(image_bytes),
+            "evidence_mime_type": f"image/{_sniff_image_type(image_bytes)}",
+            "additional_candidates": attempt.get("additional_candidates", 0),
             "correlation": {
                 "baseline_media_count": len(baseline_ids),
                 "new_media_ids_observed": 1,
