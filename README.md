@@ -1,6 +1,6 @@
 # Flow Gateway (independent) — Slice 1 + idempotent paid operations
 
-**Операторское руководство:** [USER_GUIDE_RU.md](docs/USER_GUIDE_RU.md) — актуальный проверенный путь в production и его ограничения. Ранние разделы ниже описывают исторические этапы и не являются текущим состоянием production.
+**Текущее руководство пользователя и оператора:** [docs/USER_GUIDE_RU.md](docs/USER_GUIDE_RU.md) — подключение, фактическое состояние production и эксплуатация. Все последующие разделы README документируют исторические этапы: их утверждения о текущем состоянии, отсутствии реальной генерации и количестве операций устарели.
 
 Independent, clean-room implementation of an MCP Flow Gateway. Built
 **exclusively** from `docs/behavioral_spec.txt`; see that document's
