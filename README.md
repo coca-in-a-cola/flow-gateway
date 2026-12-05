@@ -1,5 +1,7 @@
 # Flow Gateway (independent) — Slice 1 + idempotent paid operations
 
+**Операторское руководство:** [USER_GUIDE_RU.md](docs/USER_GUIDE_RU.md) — актуальный проверенный путь в production и его ограничения. Ранние разделы ниже описывают исторические этапы и не являются текущим состоянием production.
+
 Independent, clean-room implementation of an MCP Flow Gateway. Built
 **exclusively** from `docs/behavioral_spec.txt`; see that document's
 section 0 for the clean-room boundary this project is bound by. No code,
