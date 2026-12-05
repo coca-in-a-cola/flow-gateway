@@ -42,6 +42,21 @@ async def test_stream_captures_buffered_and_cancelled_reply():
     await link._capture_event({'method': 'Network.dataReceived', 'params': {'requestId': 'one', 'data': base64.b64encode(raw[20:]).decode()}})
     await link._capture_event({'method': 'Network.loadingFailed', 'params': {'requestId': 'one'}})
     assert link.create_capture_result() == ('identified', OWN)
+    assert link.create_capture_diagnostics()['responses_parsed'] == 1
+
+
+@pytest.mark.asyncio
+async def test_parse_failure_diagnostics_are_sanitized():
+    socket = Socket()
+    link = WebSocketCdpLink(socket, create_rpc_method='custom')
+    link.arm_create_capture()
+    await link._capture_event({'method': 'Network.requestWillBeSent', 'params': {'requestId': 'one', 'request': {'method': 'POST', 'url': 'https://flow.google.com/_/x/data/batchexecute?rpcids=custom'}}})
+    await link._capture_event({'method': 'Network.responseReceived', 'params': {'requestId': 'one', 'response': {'headers': {'Content-Encoding': 'gzip'}}}})
+    command = socket.sent[-1]
+    await link._capture_event({'id': command['id'], 'result': {'bufferedData': base64.b64encode(b'not json secret-value').decode()}})
+    diagnostic = link.create_capture_diagnostics()
+    assert diagnostic == {'responses_seen': 1, 'responses_parsed': 0, 'base64': True, 'streamed': True, 'compressed': True, 'network_enabled_before_navigation': False, 'parse_failure_reasons': {'invalid_frame': 1}}
+    assert 'secret-value' not in json.dumps(diagnostic)
 
 
 def test_framed_rejection_and_incomplete_are_distinct():
@@ -72,7 +87,9 @@ class Tiles:
 async def test_scoped_identity_wins_over_grid(tmp_path, ids):
     link = Tiles(('identified', OWN), ids)
     backend = FlowBrowserBackend(None, tmp_path, timeout_s=0.1)
-    outcome = await backend._correlate_new_result(link, set(), time.time())
+    attempt = {}
+    outcome = await backend._correlate_new_result(link, set(), time.time(), attempt)
+    assert attempt['attribution_confidence'] == 'scoped'
     assert outcome['kind'] == 'succeeded' and outcome['media_id'] == OWN
     assert OWN in link.selectors[0] and OTHER not in link.selectors[0]
 

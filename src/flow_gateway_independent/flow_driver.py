@@ -399,7 +399,7 @@ class CdpLink(Protocol):
     async def close(self) -> None: ...
 
 
-def _parse_create_reply(text: str) -> tuple[str, str | None]:
+def _parse_create_reply(text: str, rpc_method: str = "ogiZ0b") -> tuple[str, str | None]:
     """Interpret only a complete image RPC row; never return response text."""
     for line in text.splitlines():
         try:
@@ -409,7 +409,7 @@ def _parse_create_reply(text: str) -> tuple[str, str | None]:
         if not isinstance(rows, list):
             continue
         for row in rows:
-            if not isinstance(row, list) or len(row) < 3 or row[:2] != ["wrb.fr", "ogiZ0b"]:
+            if not isinstance(row, list) or len(row) < 3 or row[:2] != ["wrb.fr", rpc_method]:
                 continue
             if row[2] is None:
                 if len(row) > 5 and isinstance(row[5], list) and row[5]:
@@ -447,7 +447,9 @@ class WebSocketCdpLink:
     StudioWright runtime dependency.
     """
 
-    def __init__(self, websocket: Any, *, target_id: str = "", debug_port: int = 0) -> None:
+    def __init__(self, websocket: Any, *, target_id: str = "", debug_port: int = 0, create_rpc_method: str = "ogiZ0b") -> None:
+        self._create_rpc_method = create_rpc_method
+        self._network_enabled_before_navigation = False
         self._ws = websocket
         self._next_id = 1
         self._lock = asyncio.Lock()
@@ -487,6 +489,7 @@ class WebSocketCdpLink:
             if method == "Network.streamResourceContent":
                 if "error" not in message:
                     reply["streaming"] = True
+                    reply["base64"] = True
                     reply["buffer"] = base64.b64decode(message.get("result", {}).get("bufferedData", ""))
                 else:
                     reply["stream_failed"] = True
@@ -495,6 +498,7 @@ class WebSocketCdpLink:
             elif "error" not in message:
                 result = message.get("result", {})
                 body = result.get("body", "")
+                reply["base64"] = bool(result.get("base64Encoded"))
                 reply["buffer"] = base64.b64decode(body) if result.get("base64Encoded") else body.encode()
             return
         if not self._capture_armed:
@@ -505,12 +509,15 @@ class WebSocketCdpLink:
         if method == "Network.requestWillBeSent":
             request = params.get("request", {})
             url = urllib.parse.urlsplit(request.get("url", ""))
-            if request.get("method") == "POST" and url.hostname == "flow.google.com" and url.path.endswith("/batchexecute") and "ogiZ0b" in urllib.parse.parse_qs(url.query).get("rpcids", [""])[0].split(","):
+            if request.get("method") == "POST" and url.hostname == "flow.google.com" and url.path.endswith("/batchexecute") and self._create_rpc_method in urllib.parse.parse_qs(url.query).get("rpcids", [""])[0].split(","):
                 self._capture_requests[request_id] = {"buffer": b"", "chunks": []}
         reply = self._capture_requests.get(request_id)
         if reply is None:
             return
         if method == "Network.responseReceived":
+            reply["response_seen"] = True
+            headers = params.get("response", {}).get("headers", {})
+            reply["compressed"] = any(str(k).lower() == "content-encoding" and str(v).lower() not in ("", "identity") for k, v in headers.items())
             await self._capture_command("Network.streamResourceContent", request_id)
         elif method == "Network.dataReceived" and params.get("data"):
             reply["chunks"].append(base64.b64decode(params["data"]))
@@ -527,10 +534,63 @@ class WebSocketCdpLink:
         data = reply["buffer"] + b"".join(reply["chunks"])
         if len(data) > 16 * 1024 * 1024:
             return ("pending", None)
-        return _parse_create_reply(data.decode("utf-8", "replace"))
+        return _parse_create_reply(data.decode("utf-8", "replace"), self._create_rpc_method)
+
+    def create_capture_diagnostics(self) -> dict[str, Any]:
+        replies = list(self._capture_requests.values())
+        counts: dict[str, int] = {}
+        parsed = 0
+        for reply in replies:
+            if not reply.get("response_seen"):
+                continue
+            data = reply["buffer"] + b"".join(reply["chunks"])
+            if len(data) > 16 * 1024 * 1024:
+                reason = "body_too_large"
+            elif not data:
+                reason = "empty_body"
+            else:
+                reason = "invalid_frame"
+                for line in data.decode("utf-8", "replace").splitlines():
+                    try:
+                        rows = json.loads(line)
+                    except (ValueError, TypeError):
+                        continue
+                    if not isinstance(rows, list):
+                        continue
+                    reason = "method_row_missing"
+                    for row in rows:
+                        if not isinstance(row, list) or len(row) < 3 or row[:2] != ["wrb.fr", self._create_rpc_method]:
+                            continue
+                        if row[2] is None:
+                            parsed += 1
+                            reason = None
+                            break
+                        try:
+                            json.loads(row[2])
+                        except (ValueError, TypeError):
+                            reason = "invalid_payload"
+                        else:
+                            parsed += 1
+                            state, _ = _parse_create_reply(data.decode("utf-8", "replace"), self._create_rpc_method)
+                            reason = "identity_missing_or_nonunique" if state == "pending" else None
+                        break
+                    if reason != "method_row_missing":
+                        break
+                if reason is None:
+                    continue
+            counts[reason] = counts.get(reason, 0) + 1
+        return {
+            "responses_seen": sum(bool(r.get("response_seen")) for r in replies),
+            "responses_parsed": parsed,
+            "base64": any(bool(r.get("base64")) for r in replies),
+            "streamed": any(bool(r.get("streaming")) for r in replies),
+            "compressed": any(bool(r.get("compressed")) for r in replies),
+            "network_enabled_before_navigation": self._network_enabled_before_navigation,
+            "parse_failure_reasons": counts,
+        }
 
     @classmethod
-    async def open_tab(cls, debug_port: int, url: str, *, timeout_s: float = 20.0) -> "WebSocketCdpLink":
+    async def open_tab(cls, debug_port: int, url: str, *, timeout_s: float = 20.0, create_rpc_method: str = "ogiZ0b") -> "WebSocketCdpLink":
         import websockets
 
         target_id = _http_json(f"http://127.0.0.1:{debug_port}/json/new?{urllib.parse.quote(url, safe='')}", method="PUT")[
@@ -552,7 +612,7 @@ class WebSocketCdpLink:
                 "before the timeout; cannot establish whether anything downstream happened"
             )
         websocket = await websockets.connect(ws_url, max_size=64 * 1024 * 1024)
-        link = cls(websocket, target_id=target_id, debug_port=debug_port)
+        link = cls(websocket, target_id=target_id, debug_port=debug_port, create_rpc_method=create_rpc_method)
         await link._send("Page.enable")
         # SAFETY HOLD LIFTED (task t_ca5fa629 follow-up -- root-cause work
         # on the 6th durable UNKNOWN, ``deploy-verify-t-ca5fa629-...``):
@@ -1179,6 +1239,7 @@ class FlowBrowserBackend:
                         "detail": "editor content changed before submit; submit was not clicked"}
             arm_capture = getattr(link, "arm_create_capture", None)
             attempt["attribution_confidence"] = "pending" if callable(arm_capture) and callable(getattr(link, "create_capture_result", None)) else "low"
+            submitted_at = time.time()
             await self._click_submit(link)
             attempt["submit_dispatched"] = True
             await self._capture_attempt_page(link, attempt)
@@ -1228,6 +1289,12 @@ class FlowBrowserBackend:
         finally:
             if attempt["submit_dispatched"]:
                 await self._capture_attempt_page(link, attempt)
+                diagnostics = getattr(link, "create_capture_diagnostics", None)
+                if callable(diagnostics):
+                    try:
+                        attempt["create_capture"] = diagnostics()
+                    except Exception:
+                        attempt["create_capture"] = {"diagnostics_unavailable": True}
             self._write_attempt_diagnostics(attempt)
             await link.close()
 
