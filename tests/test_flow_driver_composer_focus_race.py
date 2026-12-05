@@ -127,6 +127,17 @@ def test_insert_prompt_raises_flow_composer_not_focused_directly() -> None:
     assert link.insert_log == []
 
 
+def test_empty_editor_after_insert_never_dispatches(tmp_path: Path) -> None:
+    link = FakeCdpLink(insertion_visible=False)
+    result = _backend(link, tmp_path / "evidence").execute(
+        "fresh-insertion-test", {"kind": "flow_image", "prompt": "not recorded"}
+    )
+    assert result["status"] == "failed"
+    assert result["reason"] == "composer_insertion_not_confirmed"
+    assert len(link.click_log) == 1
+    assert link.closed
+
+
 def test_ambiguous_outcome_writes_sanitized_private_diagnostics(tmp_path: Path) -> None:
     """The exact diagnostic capture the owner asked for: on an ambiguous
     (durable-UNKNOWN-bound) outcome, a private, local, sanitized file is

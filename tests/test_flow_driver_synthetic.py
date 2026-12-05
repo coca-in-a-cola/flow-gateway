@@ -63,6 +63,7 @@ class FakeCdpLink:
     body_text: str = ""
     click_log: list[tuple[float, float]] = field(default_factory=list)
     insert_log: list[str] = field(default_factory=list)
+    insertion_visible: bool = True
     closed: bool = False
     #: Simulates the real page's first-render race (see
     #: ``FlowBrowserBackend._wait_for_ready_contract``): the contract check
@@ -86,6 +87,8 @@ class FakeCdpLink:
     _lock: threading.Lock = field(default_factory=threading.Lock)
 
     async def evaluate(self, expression: str) -> Any:
+        if "composerInsertionNonEmpty" in expression:
+            return self.insertion_visible and bool(self.insert_log)
         if READY_SELECTOR in expression and "agentChipOn" in expression:
             with self._lock:
                 self._contract_checks_done += 1

@@ -233,6 +233,10 @@ class FlowAmbiguousResult(FlowDriverError):
     """
 
 
+class FlowPromptNotInserted(FlowDriverError):
+    """The editor did not contain text after insertion; no submit was sent."""
+
+
 class FlowComposerNotFocused(FlowDriverError):
     """A real click at the composer's own rect never moved real browser
     focus into it, even after ``composer_focus_poll_timeout_s`` of bounded
@@ -1043,6 +1047,12 @@ class FlowBrowserBackend:
                     "reason": "composer_focus_not_confirmed",
                     "detail": str(exc),
                 }
+            except FlowPromptNotInserted:
+                return {
+                    "status": "failed",
+                    "reason": "composer_insertion_not_confirmed",
+                    "detail": "editor remained empty after insertion; submit was not clicked",
+                }
             _log.info("composer focused key=%s attempts=%d", idempotency_key, focus_attempts)
             await self._click_submit(link)
             _log.info(
@@ -1219,6 +1229,13 @@ class FlowBrowserBackend:
             focused = bool(await link.evaluate(_composer_focused_js()))
             if focused:
                 await link.insert_text(prompt)
+                inserted = await link.evaluate(
+                    "(() => { /* composerInsertionNonEmpty */ "
+                    f"const e = document.querySelector({json.dumps(COMPOSER_SELECTOR)});"
+                    "return !!(e && (e.innerText || e.textContent || '').trim());})()"
+                )
+                if not inserted:
+                    raise FlowPromptNotInserted()
                 return attempts
             if time.time() >= deadline:
                 raise FlowComposerNotFocused(
