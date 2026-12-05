@@ -1077,7 +1077,12 @@ class FlowBrowserBackend:
                 self.timeout_s,
             )
 
-            outcome = await self._correlate_new_result(link, baseline_ids, submitted_at)
+            outcome = await self._correlate_new_result(link, baseline_ids, submitted_at, attempt)
+            if outcome["kind"] == "ambiguous":
+                attempt["correlation"] = {
+                    "new_tile_count": outcome.get("new_tile_count", 0),
+                    "reason": outcome.get("reason", "unconfirmed"),
+                }
             _log.info(
                 "correlation outcome key=%s kind=%s elapsed_s=%.1f",
                 idempotency_key,
@@ -1322,7 +1327,7 @@ class FlowBrowserBackend:
     # -- correlation: must be the result of THIS submit, or UNKNOWN ------
 
     async def _correlate_new_result(
-        self, link: CdpLink, baseline_ids: set[str], submitted_at: float
+        self, link: CdpLink, baseline_ids: set[str], submitted_at: float, attempt: dict | None = None
     ) -> dict[str, Any]:
         deadline = submitted_at + self.timeout_s
         poll_index = 0
@@ -1331,6 +1336,14 @@ class FlowBrowserBackend:
             current_ids = set(await self._collect_media_ids(link))
             new_ids = current_ids - baseline_ids
             last_new_ids_count = len(new_ids)
+            if attempt is not None:
+                # Preserve observed state across the whole wait, not just at timeout.
+                sample = {"page_states": []}
+                await self._capture_attempt_page(link, sample)
+                state = sample["page_states"][0]
+                observed = attempt.setdefault("observed_page_state", {k: False for k in ("queue", "limit", "error", "unavailable")})
+                for key in observed:
+                    observed[key] |= bool(state.get(key))
             poll_index += 1
             # One heartbeat every ~10 polls (~20s at the default 2s
             # interval) plus always the very first one -- enough to show
@@ -1376,6 +1389,8 @@ class FlowBrowserBackend:
                 _log.warning("multiple new ids=%d elapsed_s=%.1f", len(new_ids), time.time() - submitted_at)
                 return {
                     "kind": "ambiguous",
+                    "new_tile_count": len(new_ids),
+                    "reason": "multiple_unordered_candidates",
                     "detail": f"{len(new_ids)} new media ids appeared after one submit; cannot uniquely correlate",
                 }
 
@@ -1389,6 +1404,8 @@ class FlowBrowserBackend:
         )
         return {
             "kind": "ambiguous",
+            "new_tile_count": last_new_ids_count,
+            "reason": "deadline_no_new_tiles" if last_new_ids_count == 0 else "deadline_unloaded_tile",
             "detail": (
                 f"no confirmable new result within {self.timeout_s}s of dispatching the submit; "
                 "the real-world outcome (billed or not) cannot be determined from here"

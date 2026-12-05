@@ -61,6 +61,7 @@ class FakeCdpLink:
     credits_warning: bool = False
     media_timeline: list[list[str]] = field(default_factory=lambda: [[]])
     body_text: str = ""
+    page_error: bool = False
     click_log: list[tuple[float, float]] = field(default_factory=list)
     insert_log: list[str] = field(default_factory=list)
     insertion_visible: bool = True
@@ -96,7 +97,7 @@ class FakeCdpLink:
             return self.insertion_visible and bool(self.insert_log)
         if "composerPageState" in expression:
             return {"submit_present": True, "submit_disabled": False, "queue": False,
-                    "limit": False, "error": False, "tile_count": 0}
+                    "limit": False, "error": self.page_error, "tile_count": 0}
         if "composerInsertionNonEmpty" in expression:
             return self.insertion_visible and bool(self.insert_log)
         if READY_SELECTOR in expression and "agentChipOn" in expression:
@@ -208,6 +209,22 @@ def test_no_new_result_within_timeout_is_ambiguous_not_a_guessed_success(tmp_pat
     # The composer-focus click and the one submit click did happen -- the
     # ambiguity is entirely about the RESULT, not about re-clicking.
     assert len(link.click_log) == 1
+    attempt = json.loads(next((tmp_path / "evidence" / "diagnostics").glob("attempt-*.json")).read_text())
+    assert attempt["correlation"] == {"new_tile_count": 0, "reason": "deadline_no_new_tiles"}
+    assert attempt["observed_page_state"]["error"] is False
+
+
+def test_zero_new_tile_preserves_observed_error_without_page_text(tmp_path: Path) -> None:
+    link = FakeCdpLink(media_timeline=[[]], page_error=True)
+    backend = _backend(link, tmp_path / "evidence", timeout_s=0.1)
+    with pytest.raises(FlowAmbiguousResult):
+        backend.execute("zero-error", {"kind": "flow_image", "prompt": "private test prompt"})
+    path = next((tmp_path / "evidence" / "diagnostics").glob("attempt-*.json"))
+    text = path.read_text()
+    attempt = json.loads(text)
+    assert attempt["observed_page_state"] == {"queue": False, "limit": False, "error": True, "unavailable": False}
+    assert attempt["correlation"] == {"new_tile_count": 0, "reason": "deadline_no_new_tiles"}
+    assert "private test prompt" not in text
 
 
 def test_two_new_results_after_one_submit_is_ambiguous_never_guessed(tmp_path: Path) -> None:
@@ -216,6 +233,8 @@ def test_two_new_results_after_one_submit_is_ambiguous_never_guessed(tmp_path: P
 
     with pytest.raises(FlowAmbiguousResult):
         backend.execute("live-key-3", {"kind": "flow_image", "prompt": "x"})
+    attempt = json.loads(next((tmp_path / "evidence" / "diagnostics").glob("attempt-*.json")).read_text())
+    assert attempt["correlation"] == {"new_tile_count": 2, "reason": "multiple_unordered_candidates"}
 
 
 def test_refusal_text_is_a_clean_failure_not_ambiguous(tmp_path: Path) -> None:
