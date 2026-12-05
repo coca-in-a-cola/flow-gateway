@@ -152,7 +152,8 @@ def test_ambiguous_outcome_writes_sanitized_private_diagnostics(tmp_path: Path) 
     with pytest.raises(Exception):  # FlowAmbiguousResult
         backend.execute("live-key-diag-1", {"kind": "flow_image", "prompt": "the secret prompt text"})
 
-    diag_path = evidence_dir / "diagnostics" / "live-key-diag-1.json"
+    diag_path = next((evidence_dir / "diagnostics").glob("ambiguous-*.json"))
+    assert "live-key-diag-1" not in diag_path.name
     assert diag_path.exists()
     assert oct(diag_path.stat().st_mode)[-3:] == "600"
     payload = json.loads(diag_path.read_text(encoding="utf-8"))

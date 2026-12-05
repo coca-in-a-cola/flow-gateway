@@ -45,7 +45,9 @@ import base64
 import hashlib
 import json
 import logging
+import os
 import re
+import secrets
 import threading
 import time
 import urllib.error
@@ -1206,7 +1208,7 @@ class FlowBrowserBackend:
             return {"status": "failed", "reason": "invalid_payload", "detail": str(exc)}
 
         with self._profile_lock:
-            return asyncio.run(self._execute_locked(idempotency_key, request))
+            return asyncio.run(self._execute_locked(secrets.token_hex(16), request))
 
     async def _execute_locked(self, idempotency_key: str, request: FlowImageRequest) -> dict[str, Any]:
         _log.info("execute start key=%s", idempotency_key)
@@ -1363,9 +1365,10 @@ class FlowBrowserBackend:
 
         digest = hashlib.sha256(image_bytes).hexdigest()
         self.evidence_dir.mkdir(parents=True, exist_ok=True)
-        evidence_path = self.evidence_dir / f"{idempotency_key}-{media_id}.bin"
-        evidence_path.write_bytes(image_bytes)
-        evidence_path.chmod(0o600)
+        evidence_path = self.evidence_dir / f"{secrets.token_hex(16)}.bin"
+        fd = os.open(evidence_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        with os.fdopen(fd, "wb") as out:
+            out.write(image_bytes)
         _log.info(
             "evidence saved key=%s bytes=%d sha256=%s",
             idempotency_key,
@@ -1503,13 +1506,11 @@ class FlowBrowserBackend:
             attempt["page_states"].append({"unavailable": True})
 
     def _write_attempt_diagnostics(self, attempt: dict) -> None:
-        import uuid
-        import os
         try:
             target = self.diagnostics_dir or (self.evidence_dir / "diagnostics")
             target.mkdir(parents=True, exist_ok=True)
-            path = target / ("attempt-" + uuid.uuid4().hex + ".json")
-            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            path = target / ("attempt-" + secrets.token_hex(16) + ".json")
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
             with os.fdopen(fd, "w", encoding="utf-8") as out:
                 json.dump(attempt, out)
         except Exception:
@@ -1562,9 +1563,10 @@ class FlowBrowserBackend:
         }
         try:
             target_dir.mkdir(parents=True, exist_ok=True)
-            diag_path = target_dir / f"{idempotency_key}.json"
-            diag_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
-            diag_path.chmod(0o600)
+            diag_path = target_dir / f"ambiguous-{secrets.token_hex(16)}.json"
+            fd = os.open(diag_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as out:
+                json.dump(payload, out, indent=2)
         except Exception as exc:
             # Diagnostics are a bonus, not a correctness requirement --
             # never let a disk/permission problem mask the real ambiguous

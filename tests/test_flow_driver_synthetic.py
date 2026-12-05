@@ -381,7 +381,11 @@ def test_operational_milestones_are_logged_for_a_successful_submission(
 
     assert result["status"] == "succeeded"
     messages = [r.getMessage() for r in caplog.records]
-    assert any("execute start" in m and "live-key-log-1" in m for m in messages)
+    start = next(m for m in messages if "execute start" in m)
+    correlation_id = start.split("key=", 1)[1]
+    assert len(correlation_id) == 32 and all(c in "0123456789abcdef" for c in correlation_id)
+    assert any("submit dispatched" in m and correlation_id in m for m in messages)
+    assert all("live-key-log-1" not in m for m in messages)
     assert any("contract" in m and "ready=True" in m for m in messages)
     assert any("baseline" in m and "media_count=0" in m for m in messages)
     assert any("submit dispatched" in m for m in messages)
@@ -407,6 +411,10 @@ def test_ambiguous_timeout_is_logged_with_diagnostic_counts(
             backend.execute("live-key-log-2", {"kind": "flow_image", "prompt": "x"})
 
     messages = [r.getMessage() for r in caplog.records]
-    assert any("submit dispatched" in m and "live-key-log-2" in m for m in messages)
+    start = next(m for m in messages if "execute start" in m)
+    correlation_id = start.split("key=", 1)[1]
+    assert len(correlation_id) == 32 and all(c in "0123456789abcdef" for c in correlation_id)
+    assert any("submit dispatched" in m and correlation_id in m for m in messages)
     assert any("correlation deadline exceeded" in m and "baseline=0" in m for m in messages)
-    assert any("ambiguous outcome" in m and "live-key-log-2" in m for m in messages)
+    assert any("ambiguous outcome" in m and correlation_id in m for m in messages)
+    assert all("live-key-log-2" not in m for m in messages)

@@ -24,6 +24,7 @@ import base64
 import hashlib
 import json
 import logging
+import re
 from pathlib import Path
 from typing import Any
 
@@ -117,6 +118,8 @@ def build_mcp_server(
             ambiguous submission, is rejected rather than retried
             automatically -- see docs/behavioral_spec.txt section 2.D.
             """
+            if not re.fullmatch(r"[A-Za-z0-9_-]{8,64}", idempotency_key):
+                raise ToolError("invalid idempotency key")
             try:
                 submission = billing_gateway.submit(idempotency_key, payload)
                 if payload.get("kind") == "flow_image" and submission["status"] == "succeeded":

@@ -118,6 +118,13 @@ async def test_real_mcp_client_drives_flow_browser_backend_to_one_correlated_res
     async with streamable_http_client(url, http_client=http_client) as (read_stream, write_stream):
         async with ClientSession(read_stream, write_stream) as session:
             await session.initialize()
+            rejected = await session.call_tool("submit_billable_operation", {
+                "idempotency_key": "../escaped",
+                "payload": {"kind": "flow_image", "prompt": "test"},
+            })
+            assert rejected.is_error
+            assert not running_flow_gateway["link"].click_log
+            assert not (running_flow_gateway["backend"].evidence_dir.parent / "escaped.json").exists()
 
             result = await session.call_tool("submit_billable_operation", {
                 "idempotency_key": "mcp-local-flow-key-1",
