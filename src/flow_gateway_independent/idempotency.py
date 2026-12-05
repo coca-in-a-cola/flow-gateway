@@ -51,6 +51,13 @@ class IdempotencyError(RuntimeError):
     """Base class for all idempotency-store refusals."""
 
 
+class BudgetExceededError(IdempotencyError):
+    """A durable admission limit has been reached."""
+
+    def __init__(self, period: str) -> None:
+        super().__init__(f"budget_exceeded_{period}")
+
+
 class IdempotencyConflictError(IdempotencyError):
     """Same key, different payload -- spec AC8. Never executed silently."""
 
@@ -162,6 +169,7 @@ class IdempotencyStore:
         self._now = now
         self._owner_id = secrets.token_hex(16)
         self._stop_heartbeat = threading.Event()
+        self._transaction_lock = threading.RLock()
         self._conn = sqlite3.connect(
             str(self._db_path),
             isolation_level=None,  # we manage transactions explicitly below
@@ -200,6 +208,8 @@ class IdempotencyStore:
                 self._conn.execute("ALTER TABLE idempotency_records ADD COLUMN owner_id TEXT")
             if "lease_expires_at" not in columns:
                 self._conn.execute("ALTER TABLE idempotency_records ADD COLUMN lease_expires_at REAL")
+            self._conn.execute("CREATE TABLE IF NOT EXISTS budget_usage (client_id TEXT NOT NULL, claimed_at REAL NOT NULL)")
+            self._conn.execute("CREATE INDEX IF NOT EXISTS budget_usage_client_time ON budget_usage(client_id, claimed_at)")
             self._conn.execute("COMMIT")
         except BaseException:
             self._conn.execute("ROLLBACK")
@@ -248,7 +258,13 @@ class IdempotencyStore:
 
     # -- claim / record lifecycle -----------------------------------------
 
-    def claim_or_get(self, key: str, payload: Any) -> Claim | CachedOutcome:
+    def claim_or_get(self, key: str, payload: Any, *, budget: dict | None = None) -> Claim | CachedOutcome:
+        # One connection is shared by tool worker threads; serialize complete
+        # transactions and finalizations, in addition to SQLite's process lock.
+        with self._transaction_lock:
+            return self._claim_or_get(key, payload, budget=budget)
+
+    def _claim_or_get(self, key: str, payload: Any, *, budget: dict | None = None) -> Claim | CachedOutcome:
         """Atomically claim ``key`` for execution, or return its recorded outcome.
 
         Returns a :class:`Claim` when this caller is the one that must
@@ -265,10 +281,10 @@ class IdempotencyStore:
                 will not trigger a retry against the backend.
         """
         payload_hash = hash_payload(payload)
-        now = self._now()
 
         self._conn.execute("BEGIN IMMEDIATE")
         try:
+            now = self._now()
             self._conn.execute("UPDATE idempotency_records SET status = ?, updated_at = ? WHERE key = ? AND status = ? AND (owner_id IS NULL OR lease_expires_at IS NULL OR lease_expires_at <= ?)", (STATUS_UNKNOWN, now, key, STATUS_PENDING, now))
             row = self._conn.execute(
                 "SELECT payload_hash, status, result_json, expires_at FROM idempotency_records WHERE key = ?",
@@ -281,6 +297,20 @@ class IdempotencyStore:
                 row = None
 
             if row is None:
+                if budget is not None:
+                    client_id = budget["id"]
+                    # Rolling windows are 24 hours and 30 days. Future events
+                    # remain counted if the wall clock moves backwards.
+                    day, month = self._conn.execute(
+                        "SELECT COUNT(*) FILTER (WHERE claimed_at > ?), COUNT(*) "
+                        "FROM budget_usage WHERE client_id = ? AND claimed_at > ?",
+                        (now - 86400, client_id, now - 30 * 86400),
+                    ).fetchone()
+                    if day >= budget["day_limit"]:
+                        raise BudgetExceededError("day")
+                    if month >= budget["month_limit"]:
+                        raise BudgetExceededError("month")
+                    self._conn.execute("INSERT INTO budget_usage VALUES (?, ?)", (client_id, now))
                 expires_at = now + self._retention_seconds
                 self._conn.execute(
                     """
@@ -313,6 +343,10 @@ class IdempotencyStore:
             raise
 
     def _record(self, key: str, status: str, result: Any) -> None:
+        with self._transaction_lock:
+            self._record_locked(key, status, result)
+
+    def _record_locked(self, key: str, status: str, result: Any) -> None:
         now = self._now()
         result_json = json.dumps(result) if result is not None else None
         updated = self._conn.execute(

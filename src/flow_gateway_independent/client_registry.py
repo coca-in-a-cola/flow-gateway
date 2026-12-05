@@ -51,7 +51,8 @@ class ClientRegistry:
                 or type(record.get("revoked")) is not bool
                 or not isinstance(record.get("allowed_tools"), list)
                 or not record["allowed_tools"]
-                or any(not isinstance(tool, str) or not tool for tool in record["allowed_tools"])):
+                or any(not isinstance(tool, str) or not tool for tool in record["allowed_tools"])
+                or any(type(record.get(key)) is not int or record[key] < 0 for key in ("day_limit", "month_limit"))):
                 raise ValueError("invalid client registry")
         return value
 

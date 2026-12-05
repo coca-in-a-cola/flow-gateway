@@ -136,7 +136,7 @@ class BillingGateway:
         self._store = store
         self._backend = backend
 
-    def submit(self, idempotency_key: str, payload: dict[str, Any]) -> dict[str, Any]:
+    def submit(self, idempotency_key: str, payload: dict[str, Any], *, budget: dict | None = None) -> dict[str, Any]:
         """Submit a metered operation exactly once per idempotency key.
 
         Raises (never silently swallowed, never retried internally):
@@ -148,7 +148,7 @@ class BillingGateway:
                 invocation came back ambiguous; the key is now durably
                 UNKNOWN for every future caller.
         """
-        claim_or_cached = self._store.claim_or_get(idempotency_key, payload)
+        claim_or_cached = self._store.claim_or_get(idempotency_key, payload, budget=budget)
         if isinstance(claim_or_cached, CachedOutcome):
             return SubmissionResult(
                 idempotent_replay=True,

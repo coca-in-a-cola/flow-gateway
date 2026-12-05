@@ -35,7 +35,7 @@ from starlette.responses import JSONResponse, Response
 from starlette.routing import Route
 from starlette.types import ASGIApp, Receive, Scope, Send
 
-from mcp.server.mcpserver import MCPServer
+from mcp.server.mcpserver import Context, MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.server.transport_security import TransportSecurityMiddleware, TransportSecuritySettings, DEFAULT_MAX_REQUEST_BODY_SIZE
 from mcp.types import CallToolResult, ImageContent, TextContent
@@ -111,7 +111,7 @@ def build_mcp_server(
 
     if billing_gateway is not None:
         @server.tool(structured_output=False)
-        def submit_billable_operation(idempotency_key: str, payload: dict[str, Any]) -> Any:
+        def submit_billable_operation(idempotency_key: str, payload: dict[str, Any], ctx: Context) -> Any:
             """Submit a metered (paid) operation exactly once per idempotency key.
 
             Same key + same payload replays the prior terminal result
@@ -124,7 +124,9 @@ def build_mcp_server(
             if not re.fullmatch(r"[A-Za-z0-9_-]{8,64}", idempotency_key):
                 raise ToolError("invalid idempotency key")
             try:
-                submission = billing_gateway.submit(idempotency_key, payload)
+                request = ctx.request_context.request
+                budget = request.scope.get("flow_gateway_principal") if request is not None else None
+                submission = billing_gateway.submit(idempotency_key, payload, budget=budget)
                 if payload.get("kind") == "flow_image" and submission["status"] == "succeeded":
                     return _image_response(submission)
                 return submission
@@ -199,6 +201,8 @@ class _BearerGateASGIMiddleware:
             await response(scope, receive, send)
             return
 
+        # Only the trusted bearer gate can supply this request-scoped identity.
+        scope["flow_gateway_principal"] = principal
         if principal is not None and scope.get("method") == "POST":
             security_error = await self._security.validate_request(Request(scope, receive), is_post=True)
             if security_error is not None:
