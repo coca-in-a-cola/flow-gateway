@@ -399,6 +399,45 @@ class CdpLink(Protocol):
     async def close(self) -> None: ...
 
 
+def _parse_create_reply(text: str) -> tuple[str, str | None]:
+    """Interpret only a complete image RPC row; never return response text."""
+    for line in text.splitlines():
+        try:
+            rows = json.loads(line)
+        except (ValueError, TypeError):
+            continue
+        if not isinstance(rows, list):
+            continue
+        for row in rows:
+            if not isinstance(row, list) or len(row) < 3 or row[:2] != ["wrb.fr", "ogiZ0b"]:
+                continue
+            if row[2] is None:
+                if len(row) > 5 and isinstance(row[5], list) and row[5]:
+                    return ("refused", None)
+                return ("pending", None)
+            try:
+                payload = json.loads(row[2])
+            except (ValueError, TypeError):
+                return ("pending", None)
+            ids: set[str] = set()
+            def visit(node: Any) -> None:
+                if isinstance(node, list):
+                    if len(node) >= 3 and node[1] is None and all(
+                        isinstance(node[i], str) and re.fullmatch(r"[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}", node[i])
+                        for i in (0, 2)
+                    ):
+                        ids.add(node[0])
+                    for child in node:
+                        visit(child)
+                elif isinstance(node, str):
+                    match = re.match(r"^https://flow-content\.google/image/([0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12})(?:[/?#]|$)", node)
+                    if match:
+                        ids.add(match.group(1))
+            visit(payload)
+            return ("identified", next(iter(ids))) if len(ids) == 1 else ("pending", None)
+    return ("pending", None)
+
+
 class WebSocketCdpLink:
     """Real CDP link: one WebSocket connection to one Chrome page target.
 
@@ -423,6 +462,72 @@ class WebSocketCdpLink:
         #: on an ambiguous outcome -- never returned to an MCP caller.
         self._network_log: list[dict[str, str]] = []
         self._network_log_cap = 300
+        self._capture_armed = False
+        self._capture_requests: dict[str, dict[str, Any]] = {}
+        self._capture_commands: dict[int, tuple[str, str]] = {}
+
+    def arm_create_capture(self) -> None:
+        self._capture_requests.clear()
+        self._capture_commands.clear()
+        self._capture_armed = True
+
+    async def _capture_command(self, method: str, request_id: str) -> None:
+        command_id = self._next_id
+        self._next_id += 1
+        self._capture_commands[command_id] = (method, request_id)
+        await self._ws.send(json.dumps({"id": command_id, "method": method, "params": {"requestId": request_id}}))
+
+    async def _capture_event(self, message: dict[str, Any]) -> None:
+        command = self._capture_commands.pop(message.get("id"), None)
+        if command:
+            method, request_id = command
+            reply = self._capture_requests.get(request_id)
+            if reply is None:
+                return
+            if method == "Network.streamResourceContent":
+                if "error" not in message:
+                    reply["streaming"] = True
+                    reply["buffer"] = base64.b64decode(message.get("result", {}).get("bufferedData", ""))
+                else:
+                    reply["stream_failed"] = True
+                if reply.get("ended") and reply.get("finished") and not reply.get("streaming"):
+                    await self._capture_command("Network.getResponseBody", request_id)
+            elif "error" not in message:
+                result = message.get("result", {})
+                body = result.get("body", "")
+                reply["buffer"] = base64.b64decode(body) if result.get("base64Encoded") else body.encode()
+            return
+        if not self._capture_armed:
+            return
+        method = message.get("method")
+        params = message.get("params", {})
+        request_id = params.get("requestId")
+        if method == "Network.requestWillBeSent":
+            request = params.get("request", {})
+            url = urllib.parse.urlsplit(request.get("url", ""))
+            if request.get("method") == "POST" and url.hostname == "flow.google.com" and url.path.endswith("/batchexecute") and "ogiZ0b" in urllib.parse.parse_qs(url.query).get("rpcids", [""])[0].split(","):
+                self._capture_requests[request_id] = {"buffer": b"", "chunks": []}
+        reply = self._capture_requests.get(request_id)
+        if reply is None:
+            return
+        if method == "Network.responseReceived":
+            await self._capture_command("Network.streamResourceContent", request_id)
+        elif method == "Network.dataReceived" and params.get("data"):
+            reply["chunks"].append(base64.b64decode(params["data"]))
+        elif method in ("Network.loadingFinished", "Network.loadingFailed"):
+            reply["ended"] = True
+            reply["finished"] = method == "Network.loadingFinished"
+            if reply["finished"] and reply.get("stream_failed"):
+                await self._capture_command("Network.getResponseBody", request_id)
+
+    def create_capture_result(self) -> tuple[str, str | None]:
+        if len(self._capture_requests) != 1:
+            return ("pending", None)
+        reply = next(iter(self._capture_requests.values()))
+        data = reply["buffer"] + b"".join(reply["chunks"])
+        if len(data) > 16 * 1024 * 1024:
+            return ("pending", None)
+        return _parse_create_reply(data.decode("utf-8", "replace"))
 
     @classmethod
     async def open_tab(cls, debug_port: int, url: str, *, timeout_s: float = 20.0) -> "WebSocketCdpLink":
@@ -635,6 +740,10 @@ class WebSocketCdpLink:
                     if "error" in message:
                         raise FlowAmbiguousResult(f"CDP call {method} failed: {message['error']}")
                     return message.get("result", {})
+                try:
+                    await self._capture_event(message)
+                except Exception:
+                    pass  # capture is best-effort; raw event contents are private
                 # Any other message is an unsolicited CDP event on this
                 # target. This driver does not need general event-stream
                 # handling, but it DOES sanitize-and-keep
@@ -1067,6 +1176,8 @@ class FlowBrowserBackend:
                 attempt["insertion_confirmed"] = False
                 return {"status": "failed", "reason": "composer_insertion_not_confirmed",
                         "detail": "editor content changed before submit; submit was not clicked"}
+            arm_capture = getattr(link, "arm_create_capture", None)
+            attempt["attribution_confidence"] = "pending" if callable(arm_capture) and callable(getattr(link, "create_capture_result", None)) else "low"
             await self._click_submit(link)
             attempt["submit_dispatched"] = True
             await self._capture_attempt_page(link, attempt)
@@ -1282,6 +1393,9 @@ class FlowBrowserBackend:
         # Exactly one press+release pair is ever dispatched here, and this
         # whole method runs once per execute() call while holding
         # _profile_lock -- no internal retry path exists.
+        arm_capture = getattr(link, "arm_create_capture", None)
+        if callable(arm_capture):
+            arm_capture()
         await link.click_at(point["x"], point["y"])
 
     def _write_ambiguous_diagnostics(
@@ -1357,14 +1471,20 @@ class FlowBrowserBackend:
                     len(baseline_ids),
                 )
 
-            body_text = (await link.evaluate("document.body.innerText.slice(0, 2000)")) or ""
-            lowered = body_text.lower()
-            if any(phrase in lowered for phrase in _REFUSAL_PHRASES):
-                _log.warning("refusal phrase matched elapsed_s=%.1f", time.time() - submitted_at)
-                return {"kind": "refused", "detail": body_text[:500]}
-
-            if len(new_ids) == 1:
-                media_id = next(iter(new_ids))
+            capture = getattr(link, "create_capture_result", None)
+            scoped = callable(capture)
+            state, own_id = capture() if scoped else ("unavailable", None)
+            if attempt is not None and state == "identified":
+                attempt["attribution_confidence"] = "scoped"
+            if state == "refused":
+                return {"kind": "refused", "detail": "Flow explicitly rejected the image request"}
+            if not scoped:
+                body_text = (await link.evaluate("document.body.innerText.slice(0, 2000)")) or ""
+                if any(phrase in body_text.lower() for phrase in _REFUSAL_PHRASES):
+                    return {"kind": "refused", "detail": body_text[:500]}
+            candidate = own_id if state == "identified" else (next(iter(new_ids)) if not scoped and len(new_ids) == 1 else None)
+            if candidate:
+                media_id = candidate
                 tile_selector = f"{IMAGE_TILE_SELECTOR} [{MEDIA_ID_ATTRIBUTE}=\"{media_id}\"]"
                 loaded = await link.evaluate(
                     "(() => {const e = document.querySelector("
@@ -1382,7 +1502,7 @@ class FlowBrowserBackend:
                 # Tile exists but has no loaded image source yet -- still
                 # running, keep polling rather than guessing.
                 _log.debug("new tile not yet loaded elapsed_s=%.1f", time.time() - submitted_at)
-            elif len(new_ids) > 1:
+            elif not scoped and len(new_ids) > 1:
                 # More than one new tile after exactly one submit of exactly
                 # one image: correlation is not unique. Never guess which
                 # one is "ours".
@@ -1394,7 +1514,7 @@ class FlowBrowserBackend:
                     "detail": f"{len(new_ids)} new media ids appeared after one submit; cannot uniquely correlate",
                 }
 
-            await asyncio.sleep(2.0)
+            await asyncio.sleep(min(2.0, max(0.0, deadline - time.time())))
 
         _log.warning(
             "correlation deadline exceeded timeout_s=%.1f baseline=%d last_new_ids=%d",

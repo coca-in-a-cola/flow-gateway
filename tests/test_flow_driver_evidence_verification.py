@@ -330,3 +330,41 @@ def test_execute_accepts_real_image_evidence_via_the_real_default_fetch_path(tmp
     assert result["evidence_sha256"] == hashlib.sha256(_PNG).hexdigest()
     # 0600: evidence must never be group/other readable.
     assert (evidence_path.stat().st_mode & 0o777) == 0o600
+
+
+@pytest.mark.parametrize("state,expected", [
+    (("identified", "11111111-1111-4111-8111-111111111111"), "succeeded"),
+    (("refused", None), "failed"),
+    (("pending", None), "unknown"),
+])
+def test_scoped_submission_outcome_and_private_diagnostics(tmp_path, state, expected):
+    class Scoped(_FullFakeCdpLink):
+        def arm_create_capture(self):
+            self.armed = True
+        def create_capture_result(self):
+            assert self.armed
+            return state
+
+    own = "11111111-1111-4111-8111-111111111111"
+    link = Scoped(media_timeline=[[], [own, "another-tile"]], fetch_content_type="image/png", fetch_payload=_PNG)
+    backend = FlowBrowserBackend(lambda: _AsyncReturn(link), tmp_path / "evidence", timeout_s=0.03, contract_poll_timeout_s=0)
+    if expected == "unknown":
+        with pytest.raises(FlowAmbiguousResult):
+            backend.execute("test-key", {"kind": "flow_image", "prompt": "private-prompt"})
+    else:
+        result = backend.execute("test-key", {"kind": "flow_image", "prompt": "private-prompt"})
+        assert result["status"] == expected
+        if expected == "succeeded":
+            assert result["media_id"] == own
+            assert Path(result["evidence_path"]).read_bytes() == _PNG
+    for path in (tmp_path / "evidence" / "diagnostics").glob("*.json"):
+        data = path.read_text()
+        assert own not in data and "private-prompt" not in data and "signed-media" not in data
+
+
+def test_legacy_fallback_diagnostics_mark_low_confidence(tmp_path):
+    link = _FullFakeCdpLink(media_timeline=[[], ["synthetic-media"]], fetch_content_type="image/png", fetch_payload=_PNG)
+    backend = FlowBrowserBackend(lambda: _AsyncReturn(link), tmp_path, timeout_s=1, contract_poll_timeout_s=0)
+    assert backend.execute("test-key", {"kind": "flow_image", "prompt": "x"})["status"] == "succeeded"
+    diagnostic = next((tmp_path / "diagnostics").glob("attempt-*.json"))
+    assert json.loads(diagnostic.read_text())["attribution_confidence"] == "low"

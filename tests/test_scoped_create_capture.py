@@ -1,0 +1,104 @@
+import asyncio
+import base64
+import json
+import time
+
+import pytest
+
+from flow_gateway_independent.flow_driver import FlowBrowserBackend, WebSocketCdpLink, _parse_create_reply
+
+OWN = '11111111-1111-4111-8111-111111111111'
+OTHER = '22222222-2222-4222-8222-222222222222'
+WORKFLOW = '33333333-3333-4333-8333-333333333333'
+
+
+def reply(payload):
+    return ")]}'\n42\n" + json.dumps([["wrb.fr", "ogiZ0b", json.dumps(payload), None, None, None]]) + "\n"
+
+
+def rejection():
+    return json.dumps([["wrb.fr", "ogiZ0b", None, None, None, [7, "QUOTA_EXCEEDED"]]])
+
+
+class Socket:
+    def __init__(self):
+        self.sent = []
+    async def send(self, value):
+        self.sent.append(json.loads(value))
+
+
+@pytest.mark.asyncio
+async def test_stream_captures_buffered_and_cancelled_reply():
+    socket = Socket()
+    link = WebSocketCdpLink(socket)
+    link.arm_create_capture()
+    text = reply([[OWN, None, WORKFLOW]])
+    raw = text.encode()
+    await link._capture_event({'method': 'Network.requestWillBeSent', 'params': {'requestId': 'one', 'request': {'method': 'POST', 'url': 'https://flow.google.com/_/x/data/batchexecute?rpcids=ogiZ0b'}}})
+    await link._capture_event({'method': 'Network.responseReceived', 'params': {'requestId': 'one'}})
+    command = socket.sent[-1]
+    assert command['method'] == 'Network.streamResourceContent'
+    await link._capture_event({'id': command['id'], 'result': {'bufferedData': base64.b64encode(raw[:20]).decode()}})
+    await link._capture_event({'method': 'Network.dataReceived', 'params': {'requestId': 'one', 'data': base64.b64encode(raw[20:]).decode()}})
+    await link._capture_event({'method': 'Network.loadingFailed', 'params': {'requestId': 'one'}})
+    assert link.create_capture_result() == ('identified', OWN)
+
+
+def test_framed_rejection_and_incomplete_are_distinct():
+    assert _parse_create_reply(rejection()) == ('refused', None)
+    assert _parse_create_reply(rejection()[:20]) == ('pending', None)
+    assert _parse_create_reply(reply([[OWN, None, WORKFLOW], [OTHER, None, WORKFLOW]])) == ('pending', None)
+
+
+class Tiles:
+    def __init__(self, state, ids, loaded=True):
+        self.state, self.ids, self.loaded = state, ids, loaded
+        self.selectors = []
+    def create_capture_result(self):
+        return self.state
+    async def evaluate(self, expression):
+        if 'getAttribute' in expression:
+            return json.dumps(self.ids)
+        if 'currentSrc' in expression:
+            self.selectors.append(expression)
+            return 'https://example.invalid/image' if self.loaded else None
+        if 'composerPageState' in expression:
+            return {}
+        return ''
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('ids', [[OWN], [OWN, OTHER]])
+async def test_scoped_identity_wins_over_grid(tmp_path, ids):
+    link = Tiles(('identified', OWN), ids)
+    backend = FlowBrowserBackend(None, tmp_path, timeout_s=0.1)
+    outcome = await backend._correlate_new_result(link, set(), time.time())
+    assert outcome['kind'] == 'succeeded' and outcome['media_id'] == OWN
+    assert OWN in link.selectors[0] and OTHER not in link.selectors[0]
+
+
+@pytest.mark.asyncio
+async def test_rejection_is_clean(tmp_path):
+    link = Tiles(('refused', None), [])
+    outcome = await FlowBrowserBackend(None, tmp_path, timeout_s=0.1)._correlate_new_result(link, set(), time.time())
+    assert outcome['kind'] == 'refused'
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('state', [('pending', None), ('identified', OWN)])
+async def test_unobserved_or_unready_remains_ambiguous(tmp_path, monkeypatch, state):
+    async def pause(_):
+        await original_sleep(0.001)
+    original_sleep = asyncio.sleep
+    monkeypatch.setattr(asyncio, 'sleep', pause)
+    link = Tiles(state, [OWN], loaded=False)
+    outcome = await FlowBrowserBackend(None, tmp_path, timeout_s=0.01)._correlate_new_result(link, set(), time.time())
+    assert outcome['kind'] == 'ambiguous'
+
+
+@pytest.mark.asyncio
+async def test_unavailable_capture_uses_fallback(tmp_path):
+    link = Tiles(None, [OWN])
+    link.create_capture_result = None
+    outcome = await FlowBrowserBackend(None, tmp_path, timeout_s=0.1)._correlate_new_result(link, set(), time.time())
+    assert outcome['kind'] == 'succeeded' and outcome['media_id'] == OWN
