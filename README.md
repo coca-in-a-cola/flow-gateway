@@ -1,6 +1,6 @@
-# Flow Gateway (independent) — Slice 1 + idempotent paid operations
+# Flow Gateway (independent)
 
-**Текущее руководство пользователя и оператора:** [docs/USER_GUIDE_RU.md](docs/USER_GUIDE_RU.md) — подключение, фактическое состояние production и эксплуатация. Все последующие разделы README документируют исторические этапы: их утверждения о текущем состоянии, отсутствии реальной генерации и количестве операций устарели.
+**Текущее руководство пользователя и оператора:** [docs/USER_GUIDE_RU.md](docs/USER_GUIDE_RU.md) — подключение, фактическое состояние production и эксплуатация. Разделы ниже о Slice 1, тестовом backend и первых проверках являются историческими и не описывают текущее состояние production.
 
 Independent, clean-room implementation of an MCP Flow Gateway. Built
 **exclusively** from `docs/behavioral_spec.txt`; see that document's
@@ -52,12 +52,11 @@ AC7–AC9, ahead of the budget-and-panel Slice 2:
   separate OS process sharing the same store file — is also refused
   rather than executed a second time.
 
-**No real paid call exists anywhere in this repository.**
+In the original checkpoint no real paid call existed.
 `SyntheticBillingBackend` (`src/flow_gateway_independent/billing.py`) is
 an explicit, local, in-process test double; it never calls, and never
-pretends to call, Flow generation or any other real paid upstream. Real
-browser-driven Flow automation is not implemented here — see "Next step"
-below.
+pretends to call, Flow generation or any other real paid upstream. At that
+checkpoint browser-driven Flow automation had not yet been implemented.
 
 Budget enforcement/panel (spec Slice 2) and the real Chrome-profile
 session (spec Slice 4) remain **out of scope** for this checkpoint.
@@ -123,10 +122,10 @@ chmod 600 secrets/gateway-bearer-token.txt
   --bearer-token-file ./secrets/gateway-bearer-token.txt
 ```
 
-Production TLS termination is expected to use a real CA certificate for
-the same `--tls-certfile`/`--tls-keyfile` flags, or an external
-TLS-terminating reverse proxy in front of this localhost bind address —
-neither is implemented or deployed by this slice (spec section 4, F6).
+In production, Caddy terminates public HTTPS and connects to the application's
+loopback HTTPS listener at `127.0.0.1:18763`. The separate plain-HTTP
+listener on `127.0.0.1:18764` returns `426`; it is not the Caddy upstream.
+See the operator guide for the current topology and verification procedure.
 
 ## Tests
 
@@ -161,8 +160,9 @@ production host behind a real HTTPS reverse proxy — see
 procedure and the first independently-verified real success (real WEBP
 bytes, sha256-matched, idempotent replay proven). AC4–AC6 and AC10–AC11
 remain out of scope for this checkpoint (see `docs/behavioral_spec.txt`
-section 6). Production currently shows 1 confirmed `SUCCEEDED` call and 5
-durable `UNKNOWN` calls (never auto-retried).
+section 6). At the time of the Slice 8 checkpoint, production had 1 confirmed
+`SUCCEEDED` call and 5 durable `UNKNOWN` calls (never auto-retried); for
+current measured counts see the operator guide.
 
 Slice 8's own "intermittent Flow-side variability" conclusion for those
 `UNKNOWN` rows was not actually checkable from this module's own
