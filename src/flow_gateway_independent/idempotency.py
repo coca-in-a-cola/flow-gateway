@@ -211,9 +211,9 @@ class IdempotencyStore:
             """
             UPDATE idempotency_records
             SET status = ?, result_json = NULL, updated_at = ?
-            WHERE status = ? AND expires_at > ?
+            WHERE status = ?
             """,
-            (STATUS_UNKNOWN, now, STATUS_PENDING, now),
+            (STATUS_UNKNOWN, now, STATUS_PENDING),
         )
 
     # -- claim / record lifecycle -----------------------------------------
@@ -244,8 +244,8 @@ class IdempotencyStore:
                 (key,),
             ).fetchone()
 
-            if row is not None and row[3] <= now:
-                # Retention window elapsed: purge and treat as if absent.
+            if row is not None and row[1] in _TERMINAL_STATUSES and row[3] <= now:
+                # Only definite outcomes may expire; ambiguous/in-flight claims must block retries.
                 self._conn.execute("DELETE FROM idempotency_records WHERE key = ?", (key,))
                 row = None
 
