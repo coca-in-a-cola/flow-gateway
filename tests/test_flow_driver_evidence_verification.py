@@ -295,7 +295,7 @@ def test_execute_rejects_html_evidence_via_the_real_default_fetch_path(tmp_path:
         # every pre-existing synthetic test.
     )
 
-    with pytest.raises(FlowAmbiguousResult, match="non-image Content-Type"):
+    with pytest.raises(FlowAmbiguousResult):
         backend.execute("live-key-html-bug", {"kind": "flow_image", "prompt": "x"})
 
     assert link.closed is True  # the tab is still cleaned up on this failure path

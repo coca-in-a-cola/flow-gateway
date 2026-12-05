@@ -399,8 +399,16 @@ class CdpLink(Protocol):
     async def close(self) -> None: ...
 
 
-def _parse_create_reply(text: str, rpc_method: str = "ogiZ0b") -> tuple[str, str | None]:
-    """Interpret only a complete image RPC row; never return response text."""
+# One live correlation linked vrrFtb payload [0][0][0][3][4] to new,
+# ready, fetchable tiles (including two candidates); further live validation is needed.
+CREATE_RPC_METHOD = "vrrFtb"
+CREATE_IDENTITY_PATH = (0, 0, 0, 3, 4)
+
+
+def _parse_create_reply(text: str, rpc_method: str = CREATE_RPC_METHOD, identity_path: tuple[int, ...] = CREATE_IDENTITY_PATH) -> tuple[str, list[str]]:
+    """Read only the correlated field from complete image RPC rows."""
+    candidates: list[str] = []
+    refused = False
     for line in text.splitlines():
         try:
             rows = json.loads(line)
@@ -412,30 +420,28 @@ def _parse_create_reply(text: str, rpc_method: str = "ogiZ0b") -> tuple[str, str
             if not isinstance(row, list) or len(row) < 3 or row[:2] != ["wrb.fr", rpc_method]:
                 continue
             if row[2] is None:
-                if len(row) > 5 and isinstance(row[5], list) and row[5]:
-                    return ("refused", None)
-                return ("pending", None)
+                refused |= len(row) > 5 and isinstance(row[5], list) and bool(row[5])
+                continue
             try:
                 payload = json.loads(row[2])
             except (ValueError, TypeError):
-                return ("pending", None)
-            ids: set[str] = set()
-            def visit(node: Any) -> None:
-                if isinstance(node, list):
-                    if len(node) >= 3 and node[1] is None and all(
-                        isinstance(node[i], str) and re.fullmatch(r"[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}", node[i])
-                        for i in (0, 2)
-                    ):
-                        ids.add(node[0])
-                    for child in node:
-                        visit(child)
-                elif isinstance(node, str):
-                    match = re.match(r"^https://flow-content\.google/image/([0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12})(?:[/?#]|$)", node)
-                    if match:
-                        ids.add(match.group(1))
-            visit(payload)
-            return ("identified", next(iter(ids))) if len(ids) == 1 else ("pending", None)
-    return ("pending", None)
+                continue
+            try:
+                value = payload
+                for index in identity_path:
+                    value = value[index]
+            except (TypeError, IndexError, KeyError):
+                continue
+            if isinstance(value, str):
+                # The correlation probe enumerated UUID occurrences within this
+                # exact string field, not arbitrary fields elsewhere in payload.
+                for match in re.finditer(r"(?i)\b[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}\b", value):
+                    identity = match.group().lower()
+                    if identity not in candidates:
+                        candidates.append(identity)
+    if candidates:
+        return ("identified", candidates)
+    return ("refused", []) if refused else ("pending", [])
 
 
 class WebSocketCdpLink:
@@ -447,7 +453,7 @@ class WebSocketCdpLink:
     StudioWright runtime dependency.
     """
 
-    def __init__(self, websocket: Any, *, target_id: str = "", debug_port: int = 0, create_rpc_method: str = "ogiZ0b") -> None:
+    def __init__(self, websocket: Any, *, target_id: str = "", debug_port: int = 0, create_rpc_method: str = CREATE_RPC_METHOD) -> None:
         self._create_rpc_method = create_rpc_method
         self._network_enabled_before_navigation = False
         self._ws = websocket
@@ -557,14 +563,21 @@ class WebSocketCdpLink:
             if reply["finished"] and reply.get("stream_failed"):
                 await self._capture_command("Network.getResponseBody", request_id)
 
-    def create_capture_result(self) -> tuple[str, str | None]:
-        if len(self._capture_requests) != 1:
-            return ("pending", None)
-        reply = next(iter(self._capture_requests.values()))
-        data = reply["buffer"] + b"".join(reply["chunks"])
-        if len(data) > 16 * 1024 * 1024:
-            return ("pending", None)
-        return _parse_create_reply(data.decode("utf-8", "replace"), self._create_rpc_method)
+    def create_capture_result(self) -> tuple[str, list[str]]:
+        candidates: list[str] = []
+        refused = False
+        for reply in self._capture_requests.values():
+            data = reply["buffer"] + b"".join(reply["chunks"])
+            if len(data) > 16 * 1024 * 1024:
+                continue
+            state, ids = _parse_create_reply(data.decode("utf-8", "replace"), self._create_rpc_method)
+            refused |= state == "refused"
+            for media_id in ids:
+                if media_id not in candidates:
+                    candidates.append(media_id)
+        if candidates:
+            return ("identified", candidates)
+        return ("refused", []) if refused else ("pending", [])
 
     def create_capture_diagnostics(self) -> dict[str, Any]:
         replies = list(self._capture_requests.values())
@@ -632,7 +645,7 @@ class WebSocketCdpLink:
         }
 
     @classmethod
-    async def open_tab(cls, debug_port: int, url: str, *, timeout_s: float = 20.0, create_rpc_method: str = "ogiZ0b") -> "WebSocketCdpLink":
+    async def open_tab(cls, debug_port: int, url: str, *, timeout_s: float = 20.0, create_rpc_method: str = CREATE_RPC_METHOD) -> "WebSocketCdpLink":
         import websockets
 
         target_id = _http_json(f"http://127.0.0.1:{debug_port}/json/new?about:blank", method="PUT")[
@@ -1329,8 +1342,7 @@ class FlowBrowserBackend:
             # _fetch_bytes_via_browser), so this must happen before the
             # `finally` below closes the tab.
             media_id = outcome["media_id"]
-            content_type, image_bytes = await self._fetch_evidence_bytes(link, outcome["image_url"])
-            _verify_image_evidence(content_type, image_bytes)
+            image_bytes = outcome["image_bytes"]
         finally:
             if attempt["submit_dispatched"]:
                 await self._capture_attempt_page(link, attempt)
@@ -1560,6 +1572,9 @@ class FlowBrowserBackend:
         fallback_at = submitted_at + max(0.0, min(self.scoped_fallback_window_s, self.timeout_s / 2))
         poll_index = 0
         last_new_ids_count = 0
+        readiness: dict[str, bool] = {}
+        transitions = 0
+        ordered_ids: list[str] = []
         while time.time() < deadline:
             current_ids = set(await self._collect_media_ids(link))
             new_ids = current_ids - baseline_ids
@@ -1587,7 +1602,17 @@ class FlowBrowserBackend:
 
             capture = getattr(link, "create_capture_result", None)
             scoped = callable(capture)
-            state, own_id = capture() if scoped else ("unavailable", None)
+            state, own_ids = capture() if scoped else ("unavailable", [])
+            if state == "identified":
+                for identity in ([own_ids] if isinstance(own_ids, str) else own_ids or []):
+                    if identity not in ordered_ids:
+                        ordered_ids.append(identity)
+            if ordered_ids:
+                state = "identified"
+            if attempt is not None:
+                attempt["candidates_parsed"] = len(ordered_ids)
+                attempt["additional_candidates"] = max(0, len(ordered_ids) - 1)
+                attempt["readiness_transitions"] = transitions
             fallback = not scoped or (state != "identified" and time.time() >= fallback_at)
             if attempt is not None:
                 if state == "identified":
@@ -1601,27 +1626,39 @@ class FlowBrowserBackend:
                 body_text = (await link.evaluate("document.body.innerText.slice(0, 2000)")) or ""
                 if any(phrase in body_text.lower() for phrase in _REFUSAL_PHRASES):
                     return {"kind": "refused", "detail": body_text[:500]}
-            candidate = own_id if state == "identified" else (next(iter(new_ids)) if fallback and len(new_ids) == 1 else None)
-            if candidate:
-                media_id = candidate
+            candidates = ordered_ids if state == "identified" else (list(new_ids) if fallback and len(new_ids) == 1 else [])
+            for media_id in candidates:
                 tile_selector = f"{IMAGE_TILE_SELECTOR} [{MEDIA_ID_ATTRIBUTE}=\"{media_id}\"]"
                 loaded = await link.evaluate(
                     "(() => {const e = document.querySelector("
                     f"{json.dumps(tile_selector)}"
                     ");"
-                    "if (!e) return null;"
-                    "const src = e.currentSrc || e.src || '';"
+                    "const tile = e && e.closest('flow-image-tile');"
+                    "const img = tile && tile.querySelector('img');"
+                    "if (!img || !img.complete || !img.naturalWidth) return null;"
+                    "const src = img.currentSrc || img.src || '';"
                     "return src && !src.startsWith('data:') ? src : null;})()"
                 )
-                if loaded:
-                    _log.info(
-                        "new result loaded elapsed_s=%.1f", time.time() - submitted_at
-                    )
-                    return {"kind": "succeeded", "media_id": media_id, "image_url": loaded, "confirmed_at": time.time()}
-                # Tile exists but has no loaded image source yet -- still
-                # running, keep polling rather than guessing.
-                _log.debug("new tile not yet loaded elapsed_s=%.1f", time.time() - submitted_at)
-            elif fallback and len(new_ids) > 1:
+                is_ready = bool(loaded)
+                if readiness.get(media_id, False) != is_ready:
+                    transitions += 1
+                readiness[media_id] = is_ready
+                if attempt is not None:
+                    attempt["readiness_transitions"] = transitions
+                if loaded and time.time() < deadline:
+                    try:
+                        content_type, image_bytes = await asyncio.wait_for(
+                            self._fetch_evidence_bytes(link, loaded), max(0.001, deadline - time.time()))
+                        _verify_image_evidence(content_type, image_bytes)
+                    except Exception:
+                        # A ready source may still be unavailable or invalid; try
+                        # the next candidate and keep polling until the deadline.
+                        continue
+                    if time.time() < deadline:
+                        _log.info("new result loaded elapsed_s=%.1f", time.time() - submitted_at)
+                        return {"kind": "succeeded", "media_id": media_id, "image_url": loaded,
+                                "image_bytes": image_bytes, "confirmed_at": time.time()}
+            if not candidates and fallback and len(new_ids) > 1:
                 # More than one new tile after exactly one submit of exactly
                 # one image: correlation is not unique. Never guess which
                 # one is "ours".

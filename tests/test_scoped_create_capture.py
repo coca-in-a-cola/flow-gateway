@@ -12,12 +12,16 @@ OTHER = '22222222-2222-4222-8222-222222222222'
 WORKFLOW = '33333333-3333-4333-8333-333333333333'
 
 
+def payload(identity):
+    return [[[ [None, None, None, [None, None, None, None, identity]] ]]]
+
+
 def reply(payload):
-    return ")]}'\n42\n" + json.dumps([["wrb.fr", "ogiZ0b", json.dumps(payload), None, None, None]]) + "\n"
+    return ")]}'\n42\n" + json.dumps([["wrb.fr", "vrrFtb", json.dumps(payload), None, None, None]]) + "\n"
 
 
 def rejection():
-    return json.dumps([["wrb.fr", "ogiZ0b", None, None, None, [7, "QUOTA_EXCEEDED"]]])
+    return json.dumps([["wrb.fr", "vrrFtb", None, None, None, [7, "QUOTA_EXCEEDED"]]])
 
 
 class Socket:
@@ -32,18 +36,18 @@ async def test_stream_captures_buffered_and_cancelled_reply():
     socket = Socket()
     link = WebSocketCdpLink(socket)
     link.arm_create_capture()
-    text = reply([[OWN, None, WORKFLOW]])
+    text = reply(payload(OWN))
     raw = text.encode()
-    await link._capture_event({'method': 'Network.requestWillBeSent', 'params': {'requestId': 'one', 'request': {'method': 'POST', 'url': 'https://flow.google.com/_/x/data/batchexecute?rpcids=ogiZ0b'}}})
+    await link._capture_event({'method': 'Network.requestWillBeSent', 'params': {'requestId': 'one', 'request': {'method': 'POST', 'url': 'https://flow.google.com/_/x/data/batchexecute?rpcids=vrrFtb'}}})
     await link._capture_event({'method': 'Network.responseReceived', 'params': {'requestId': 'one'}})
     command = socket.sent[-1]
     assert command['method'] == 'Network.streamResourceContent'
     await link._capture_event({'id': command['id'], 'result': {'bufferedData': base64.b64encode(raw[:20]).decode()}})
     await link._capture_event({'method': 'Network.dataReceived', 'params': {'requestId': 'one', 'data': base64.b64encode(raw[20:]).decode()}})
     await link._capture_event({'method': 'Network.loadingFailed', 'params': {'requestId': 'one'}})
-    assert link.create_capture_result() == ('identified', OWN)
+    assert link.create_capture_result() == ('identified', [OWN])
     assert link.create_capture_diagnostics()['responses_parsed'] == 1
-    assert link.create_capture_diagnostics()['observed_response_methods'] == ['ogiZ0b']
+    assert link.create_capture_diagnostics()['observed_response_methods'] == ['vrrFtb']
 
 
 @pytest.mark.asyncio
@@ -99,9 +103,9 @@ async def test_target_counters_and_request_methods_are_sanitized():
 
 
 def test_framed_rejection_and_incomplete_are_distinct():
-    assert _parse_create_reply(rejection()) == ('refused', None)
-    assert _parse_create_reply(rejection()[:20]) == ('pending', None)
-    assert _parse_create_reply(reply([[OWN, None, WORKFLOW], [OTHER, None, WORKFLOW]])) == ('pending', None)
+    assert _parse_create_reply(rejection()) == ('refused', [])
+    assert _parse_create_reply(rejection()[:20]) == ('pending', [])
+    assert _parse_create_reply(reply(payload(OWN + ',' + OTHER))) == ('identified', [OWN, OTHER])
 
 
 class Tiles:
@@ -119,6 +123,45 @@ class Tiles:
         if 'composerPageState' in expression:
             return {}
         return ''
+
+
+@pytest.fixture(autouse=True)
+def tile_bytes(monkeypatch):
+    original = FlowBrowserBackend._fetch_evidence_bytes
+    async def fetch(self, link, url):
+        if isinstance(link, Tiles):
+            return 'image/png', b'\x89PNG\r\n\x1a\n' + b'valid image fixture'
+        return await original(self, link, url)
+    monkeypatch.setattr(FlowBrowserBackend, '_fetch_evidence_bytes', fetch)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('ready,expected', [({OWN, OTHER}, OWN), ({OTHER}, OTHER)])
+async def test_ordered_candidates_choose_first_verified(tmp_path, ready, expected):
+    link = Tiles(('identified', [OWN, OTHER]), [OWN, OTHER])
+    async def evaluate(expression):
+        if 'getAttribute' in expression:
+            return json.dumps([OWN, OTHER])
+        if 'currentSrc' in expression:
+            link.selectors.append(expression)
+            return 'https://example.invalid/image' if any(x in expression for x in ready) else None
+        return {}
+    link.evaluate = evaluate
+    attempt = {}
+    outcome = await FlowBrowserBackend(None, tmp_path, timeout_s=0.2)._correlate_new_result(link, set(), time.time(), attempt)
+    assert outcome['media_id'] == expected
+    assert attempt['additional_candidates'] == 1
+    assert attempt['readiness_transitions'] == 1
+
+
+def test_multiple_responses_dedupe_and_malformed_count():
+    link = WebSocketCdpLink(Socket())
+    for key, body in [('a', reply(payload(OWN))), ('b', '{'), ('c', reply(payload(OWN)) + reply(payload(OTHER)))]:
+        link._capture_requests[key] = {'buffer': body.encode(), 'chunks': [], 'response_seen': True}
+    assert link.create_capture_result() == ('identified', [OWN, OTHER])
+    diag = link.create_capture_diagnostics()
+    assert diag['responses_seen'] == 3
+    assert diag['parse_failure_reasons']['invalid_frame'] == 1
 
 
 @pytest.mark.asyncio
