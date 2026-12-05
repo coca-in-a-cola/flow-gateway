@@ -29,7 +29,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+import secrets
 import sqlite3
+import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -42,6 +44,7 @@ IDEMPOTENCY_CONFLICT_MESSAGE = "конфликт идемпотентного к
 
 #: Spec section 2.D: "минимум на 24 часа".
 MIN_RETENTION_SECONDS = 24 * 60 * 60
+LEASE_SECONDS = 300
 
 
 class IdempotencyError(RuntimeError):
@@ -157,13 +160,15 @@ class IdempotencyStore:
         self._db_path = Path(db_path)
         self._retention_seconds = retention_seconds
         self._now = now
+        self._owner_id = secrets.token_hex(16)
+        self._stop_heartbeat = threading.Event()
         self._conn = sqlite3.connect(
             str(self._db_path),
             isolation_level=None,  # we manage transactions explicitly below
             check_same_thread=False,
         )
-        self._conn.execute("PRAGMA journal_mode = WAL")
         self._conn.execute("PRAGMA busy_timeout = 5000")
+        self._conn.execute("PRAGMA journal_mode = WAL")
         self._conn.execute(
             """
             CREATE TABLE IF NOT EXISTS idempotency_records (
@@ -177,9 +182,37 @@ class IdempotencyStore:
             )
             """
         )
+        self._conn.execute("BEGIN IMMEDIATE")
+        try:
+            columns = {row[1] for row in self._conn.execute("PRAGMA table_info(idempotency_records)")}
+            if "owner_id" not in columns:
+                self._conn.execute("ALTER TABLE idempotency_records ADD COLUMN owner_id TEXT")
+            if "lease_expires_at" not in columns:
+                self._conn.execute("ALTER TABLE idempotency_records ADD COLUMN lease_expires_at REAL")
+            self._conn.execute("COMMIT")
+        except BaseException:
+            self._conn.execute("ROLLBACK")
+            raise
         self._reconcile_orphaned_pending_on_open()
+        self._heartbeat = threading.Thread(target=self._heartbeat_loop, daemon=True)
+        self._heartbeat.start()
+
+    def _heartbeat_loop(self) -> None:
+        conn = sqlite3.connect(str(self._db_path), isolation_level=None, timeout=5)
+        try:
+            while not self._stop_heartbeat.wait(LEASE_SECONDS / 3):
+                try:
+                    now = self._now()
+                    conn.execute("UPDATE idempotency_records SET lease_expires_at = ? WHERE owner_id = ? AND status = ? AND lease_expires_at > ?", (now + LEASE_SECONDS, self._owner_id, STATUS_PENDING, now))
+                except sqlite3.Error:
+                    pass  # expiry is fail-closed; never resurrect a lost lease
+        finally:
+            conn.close()
 
     def close(self) -> None:
+        self._stop_heartbeat.set()
+        self._heartbeat.join()
+        self._conn.execute("UPDATE idempotency_records SET status = ?, updated_at = ? WHERE status = ? AND owner_id = ?", (STATUS_UNKNOWN, self._now(), STATUS_PENDING, self._owner_id))
         self._conn.close()
 
     def __enter__(self) -> "IdempotencyStore":
@@ -191,29 +224,15 @@ class IdempotencyStore:
     # -- restart / crash reconciliation ---------------------------------
 
     def _reconcile_orphaned_pending_on_open(self) -> None:
-        """Turn any pre-existing PENDING row into a durable UNKNOWN row.
-
-        A row is only ever PENDING between a ``claim`` call and the
-        matching ``record_*`` call *within the lifetime of one
-        IdempotencyStore instance*. Opening a brand-new instance against
-        this file (i.e. the gateway process starting up, including after
-        a crash) can only ever observe a PENDING row that belonged to a
-        *previous* instance -- one that never got to record a definite
-        outcome. We cannot know whether that previous, interrupted
-        execution actually reached/charged the paid backend, so the only
-        honest outcome is the durable UNKNOWN state, never a silent
-        "treat it as not having happened" (which could double-charge on
-        retry) and never a silent "treat it as succeeded" (which could
-        hide a real failure).
-        """
+        """Reconcile expired or legacy ownerless claims; never reclaim them."""
         now = self._now()
         self._conn.execute(
             """
             UPDATE idempotency_records
             SET status = ?, result_json = NULL, updated_at = ?
-            WHERE status = ?
+            WHERE status = ? AND (owner_id IS NULL OR lease_expires_at IS NULL OR lease_expires_at <= ?)
             """,
-            (STATUS_UNKNOWN, now, STATUS_PENDING),
+            (STATUS_UNKNOWN, now, STATUS_PENDING, now),
         )
 
     # -- claim / record lifecycle -----------------------------------------
@@ -239,6 +258,7 @@ class IdempotencyStore:
 
         self._conn.execute("BEGIN IMMEDIATE")
         try:
+            self._conn.execute("UPDATE idempotency_records SET status = ?, updated_at = ? WHERE key = ? AND status = ? AND (owner_id IS NULL OR lease_expires_at IS NULL OR lease_expires_at <= ?)", (STATUS_UNKNOWN, now, key, STATUS_PENDING, now))
             row = self._conn.execute(
                 "SELECT payload_hash, status, result_json, expires_at FROM idempotency_records WHERE key = ?",
                 (key,),
@@ -254,10 +274,10 @@ class IdempotencyStore:
                 self._conn.execute(
                     """
                     INSERT INTO idempotency_records
-                        (key, payload_hash, status, result_json, created_at, updated_at, expires_at)
-                    VALUES (?, ?, ?, NULL, ?, ?, ?)
+                        (key, payload_hash, status, result_json, created_at, updated_at, expires_at, owner_id, lease_expires_at)
+                    VALUES (?, ?, ?, NULL, ?, ?, ?, ?, ?)
                     """,
-                    (key, payload_hash, STATUS_PENDING, now, now, expires_at),
+                    (key, payload_hash, STATUS_PENDING, now, now, expires_at, self._owner_id, now + LEASE_SECONDS),
                 )
                 self._conn.execute("COMMIT")
                 return Claim(key=key, payload_hash=payload_hash)
@@ -284,10 +304,12 @@ class IdempotencyStore:
     def _record(self, key: str, status: str, result: Any) -> None:
         now = self._now()
         result_json = json.dumps(result) if result is not None else None
-        self._conn.execute(
-            "UPDATE idempotency_records SET status = ?, result_json = ?, updated_at = ? WHERE key = ?",
-            (status, result_json, now, key),
+        updated = self._conn.execute(
+            "UPDATE idempotency_records SET status = ?, result_json = ?, updated_at = ? WHERE key = ? AND status = ? AND owner_id = ? AND lease_expires_at > ?",
+            (status, result_json, now, key, STATUS_PENDING, self._owner_id, now),
         )
+        if updated.rowcount != 1:
+            raise IdempotencyUnknownOutcomeError(key)
 
     def record_succeeded(self, key: str, result: Any) -> None:
         """Finalize ``key`` as a successful, replayable terminal outcome."""
